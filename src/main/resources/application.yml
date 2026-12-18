@@ -1,0 +1,18 @@
+spring:
+  profiles:
+    active: dev
+  application:
+    name: excel-backend          # 注册到 Nacos 的服务名，必须和 Gateway 的 lb://excel-backend 对应
+  cloud:
+    nacos:
+      discovery:
+        # 注册中心地址：默认连本机 Docker 里的 Nacos（127.0.0.1:8848）
+        # 在 Docker 容器里跑时，用环境变量 NACOS_ADDR=nacos:8848 覆盖（容器名互访）
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}
+      config:
+        server-addr: ${NACOS_ADDR:127.0.0.1:8848}   # 配置中心（与注册中心同实例）
+        file-extension: yaml
+        group: DEFAULT_GROUP
+  config:
+    import:
+      - nacos:excel-backend.yaml           # 启动时从 Nacos 拉取该配置，模拟线上配置中心

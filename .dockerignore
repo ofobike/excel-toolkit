@@ -1,0 +1,7 @@
+.idea
+.git
+src
+test_images
+.claude
+*.log
+logs

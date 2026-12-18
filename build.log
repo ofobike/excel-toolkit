@@ -1,0 +1,45 @@
+[INFO] Scanning for projects...
+[INFO] 
+[INFO] ---------------------< com.toolkit:excel-toolkit >----------------------
+[INFO] Building excel-toolkit 1.0.0
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO] 
+[INFO] --- resources:3.2.0:resources (default-resources) @ excel-toolkit ---
+[INFO] Using 'UTF-8' encoding to copy filtered resources.
+[INFO] Using 'UTF-8' encoding to copy filtered properties files.
+[INFO] Copying 2 resources
+[INFO] Copying 2 resources
+[INFO] 
+[INFO] --- compiler:3.13.0:compile (default-compile) @ excel-toolkit ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 66 source files with javac [debug parameters target 11] to target\classes
+[INFO] /F:/开源项目/excel-toolkit/src/main/java/com/toolkit/excel/service/TestDataService.java: F:\开源项目\excel-toolkit\src\main\java\com\toolkit\excel\service\TestDataService.java使用或覆盖了已过时的 API。
+[INFO] /F:/开源项目/excel-toolkit/src/main/java/com/toolkit/excel/service/TestDataService.java: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+[INFO] 
+[INFO] --- resources:3.2.0:testResources (default-testResources) @ excel-toolkit ---
+[INFO] Using 'UTF-8' encoding to copy filtered resources.
+[INFO] Using 'UTF-8' encoding to copy filtered properties files.
+[INFO] skip non existing resourceDirectory F:\开源项目\excel-toolkit\src\test\resources
+[INFO] 
+[INFO] --- compiler:3.13.0:testCompile (default-testCompile) @ excel-toolkit ---
+[INFO] No sources to compile
+[INFO] 
+[INFO] --- surefire:2.22.2:test (default-test) @ excel-toolkit ---
+[INFO] Tests are skipped.
+[INFO] 
+[INFO] --- jar:3.2.2:jar (default-jar) @ excel-toolkit ---
+[INFO] Building jar: F:\开源项目\excel-toolkit\target\excel-toolkit.jar
+[INFO] 
+[INFO] --- spring-boot:2.7.18:repackage (repackage) @ excel-toolkit ---
+[INFO] Replacing main artifact with repackaged archive
+[INFO] 
+[INFO] --- spring-boot:2.7.18:repackage (default) @ excel-toolkit ---
+[INFO] Replacing main artifact with repackaged archive
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  7.212 s
+[INFO] Finished at: 2026-07-25T15:38:47+08:00
+[INFO] ------------------------------------------------------------------------
+

@@ -1,0 +1,247 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration scan="true" scanPeriod="60 seconds" debug="false">
+    <!--确保使用的是 logback-spring.xml（而不是 logback.xml），这样 <springProperty> 才能解析-->
+    <statusListener class="ch.qos.logback.core.status.NopStatusListener"/>
+    <springProperty scope="context" name="APP_NAME" source="spring.application.name" defaultValue="monitor-noticenorms"/>
+    <!-- 读取配置中的端口号；注意：当 server.port=0(随机端口) 时，这里无法获取实际运行端口，仅能取到配置值或默认值 -->
+    <springProperty scope="context" name="SERVER_PORT" source="server.port" defaultValue="8080"/>
+    <contextName>${APP_NAME}</contextName>
+
+    <!-- 读取本机 IP 用于区分日志目录（保持与现有 logback.xml 一致） -->
+    <property name="LOG_PATH" value="/home/hsyq/logs${SERVER_PORT}/${APP_NAME}/${KX_HOST_IP}"/>
+
+    <!-- Spring Boot 转换器（保留） -->
+    <conversionRule conversionWord="clr" converterClass="org.springframework.boot.logging.logback.ColorConverter"/>
+    <conversionRule conversionWord="wex" converterClass="org.springframework.boot.logging.logback.WhitespaceThrowableProxyConverter"/>
+    <conversionRule conversionWord="wEx" converterClass="org.springframework.boot.logging.logback.ExtendedWhitespaceThrowableProxyConverter"/>
+
+    <property name="CONSOLE_LOG_PATTERN"
+              value="${CONSOLE_LOG_PATTERN:-%clr(%d{HH:mm:ss.SSS}){faint} %clr(${LOG_LEVEL_PATTERN:-%5p}) %clr(${PID:- }){magenta} %clr(---){faint} %clr([%15.15t]){faint} %clr(%-40.40logger{39}){cyan} %clr(:){faint} %m%n${LOG_EXCEPTION_CONVERSION_WORD:-%wEx}}"/>
+    <property name="FILE_LOG_PATTERN"
+              value="${FILE_LOG_PATTERN:-%d{yyyy-MM-dd HH:mm:ss.SSS} ${LOG_LEVEL_PATTERN:-%5p} ${PID:- } --- [%t] %-40.40logger{39} : %m%n${LOG_EXCEPTION_CONVERSION_WORD:-%wEx}}"/>
+
+    <!-- 控制台输出（仅在 dev/test 使用） -->
+    <appender name="console" class="ch.qos.logback.core.ConsoleAppender">
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>DEBUG</level>
+        </filter>
+        <encoder>
+            <pattern>${CONSOLE_LOG_PATTERN}</pattern>
+        </encoder>
+    </appender>
+
+    <!-- 通用参数 - 严格控制磁盘占用（防止磁盘占满影响Kafka消费） -->
+    <property name="LOG_MAX_FILE_SIZE" value="10MB"/>   <!-- 单文件最大10MB -->
+    <property name="LOG_MAX_HISTORY" value="1"/>        <!-- 只保留1天历史 -->
+    <property name="LOG_TOTAL_SIZE_CAP" value="500MB"/> <!-- 总大小上限500MB -->
+
+    <!-- 文件 appenders（与现有保持一致） -->
+    <appender name="allFile" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/log.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/log.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+            <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+        </encoder>
+        <filter class="ch.qos.logback.classic.filter.ThresholdFilter">
+            <level>DEBUG</level>
+        </filter>
+    </appender>
+
+    <appender name="errorFile" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/error.log</file>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/error.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+            <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+        </encoder>
+        <append>true</append>
+        <filter class="ch.qos.logback.classic.filter.LevelFilter">
+            <level>ERROR</level>
+            <onMatch>ACCEPT</onMatch>
+            <onMismatch>DENY</onMismatch>
+        </filter>
+    </appender>
+
+    <!-- infoFile 和 debugFile 已移除，避免与 allFile 重复存储 -->
+
+    <appender name="monitorFileAppender" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/monitor/monitor.log</file>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/monitor/monitor.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+            <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+        <append>true</append>
+    </appender>
+
+    <appender name="monitorErrorFileAppender" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/monitor/monitor_error.log</file>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/monitor/monitor_error.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+            <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+        <append>true</append>
+        <filter class="ch.qos.logback.classic.filter.LevelFilter">
+            <level>ERROR</level>
+            <onMatch>ACCEPT</onMatch>
+            <onMismatch>DENY</onMismatch>
+        </filter>
+    </appender>
+
+    <appender name="tollFileAppender" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/toll/toll.log</file>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/toll/toll.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+            <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+        <append>true</append>
+    </appender>
+
+    <appender name="tollErrorFileAppender" class="ch.qos.logback.core.rolling.RollingFileAppender">
+        <file>${LOG_PATH}/toll/toll_error.log</file>
+        <encoder>
+            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <charset>UTF-8</charset>
+        </encoder>
+        <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+            <fileNamePattern>${LOG_PATH}/toll/toll_error.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+            <maxFileSize>${LOG_MAX_FILE_SIZE}</maxFileSize>
+            <maxHistory>${LOG_MAX_HISTORY}</maxHistory>
+            <totalSizeCap>${LOG_TOTAL_SIZE_CAP}</totalSizeCap>
+            <cleanHistoryOnStart>true</cleanHistoryOnStart>
+        </rollingPolicy>
+        <append>true</append>
+        <filter class="ch.qos.logback.classic.filter.LevelFilter">
+            <level>ERROR</level>
+            <onMatch>ACCEPT</onMatch>
+            <onMismatch>DENY</onMismatch>
+        </filter>
+    </appender>
+
+    <!-- 异步包装器（优化队列大小，磁盘不足时允许丢弃非ERROR日志） -->
+    <appender name="asyncAllFile" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="allFile"/>
+        <queueSize>1024</queueSize>
+        <discardingThreshold>256</discardingThreshold>  <!-- 队列剩余25%时丢弃INFO/DEBUG -->
+        <includeCallerData>false</includeCallerData>
+        <neverBlock>true</neverBlock>  <!-- 防止阻塞业务线程 -->
+    </appender>
+
+    <appender name="asyncErrorFile" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="errorFile"/>
+        <queueSize>1024</queueSize>
+        <discardingThreshold>0</discardingThreshold>  <!-- ERROR日志不丢弃 -->
+        <includeCallerData>false</includeCallerData>
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <appender name="asyncMonitorFile" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="monitorFileAppender"/>
+        <queueSize>512</queueSize>
+        <discardingThreshold>128</discardingThreshold>
+        <includeCallerData>false</includeCallerData>
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <appender name="asyncMonitorErrorFile" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="monitorErrorFileAppender"/>
+        <queueSize>512</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+        <includeCallerData>false</includeCallerData>
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <appender name="asyncTollFile" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="tollFileAppender"/>
+        <queueSize>512</queueSize>
+        <discardingThreshold>128</discardingThreshold>
+        <includeCallerData>false</includeCallerData>
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <appender name="asyncTollErrorFile" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="tollErrorFileAppender"/>
+        <queueSize>512</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+        <includeCallerData>false</includeCallerData>
+        <neverBlock>true</neverBlock>
+    </appender>
+
+    <!-- 第三方框架日志级别控制（减少不必要的日志） -->
+    <logger name="org.springframework" level="WARN"/>
+    <logger name="org.apache.kafka" level="WARN"/>
+    <logger name="com.alibaba" level="WARN"/>
+    <logger name="org.hibernate" level="WARN"/>
+    <logger name="com.zaxxer.hikari" level="WARN"/>
+
+    <!-- 分环境 root 和包级别控制 -->
+    <!-- 开发环境：DEBUG级别，输出控制台+文件 -->
+    <!-- trace(追踪) debug(调试) info(信息) warn(告警) error(错误) fatal(致命) -->
+    <!-- 若配置日志级别为 INFO，则仅 INFO/WARN/ERROR/FATAL 会输出，TRACE/DEBUG 会被过滤；级别越「高」，输出的日志越少 -->
+    <!-- 级别越高，触发条件越苛刻，输出的日志越少 -->
+    <!--
+     TRACE/DEBUG：“鸡毛蒜皮”，只在开发 / 调试时要，生产环境全关；
+     INFO：“日常流水”，生产必输，记录正常业务；
+     WARN/ERROR/FATAL：“问题日志”，WARN 是小问题，ERROR 是大问题，FATAL 是致命问题，越往上越紧急。
+    -->
+
+    <springProfile name="dev"> <!-- 仅在 Spring 激活 dev 环境时生效 -->
+        <root level="DEBUG"> <!-- 全局根日志规则 -->
+            <appender-ref ref="console"/> <!-- 日志输出到控制台 -->
+            <appender-ref ref="asyncAllFile"/> <!-- 日志异步输出到全量文件 -->
+            <appender-ref ref="asyncErrorFile"/> <!-- 错误日志异步输出到错误文件 -->
+        </root>
+        <!-- 特定包的日志规则（覆盖全局） -->
+        <logger name="cn.allbs.excel" level="DEBUG"/>
+    </springProfile>
+    <!--测试环境-->
+    <springProfile name="test">
+        <root level="INFO">
+            <appender-ref ref="console"/>
+            <appender-ref ref="asyncAllFile"/>
+            <appender-ref ref="asyncErrorFile"/>
+        </root>
+        <logger name="cn.allbs.excel" level="INFO"/>
+    </springProfile>
+
+    <!--线上环境-->
+    <springProfile name="prod">
+        <root level="INFO">
+            <appender-ref ref="asyncAllFile"/>
+            <appender-ref ref="asyncErrorFile"/>
+            <!-- 生产环境不输出到控制台 -->
+        </root>
+        <logger name="cn.allbs.excel" level="DEBUG"/>
+    </springProfile>
+</configuration>
