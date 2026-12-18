@@ -38,3 +38,8 @@ build/
 ### Mac OS ###
 .DS_Store
 .claude
+
+### Worktrees & runtime artifacts ###
+.worktrees/
+logs/
+*.hprof
