@@ -8,7 +8,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>2.7.18</version>
+        <version>3.5.16</version>
         <relativePath/>
     </parent>
 
@@ -19,20 +19,38 @@
     <description>Excel 导入导出工具集</description>
 
     <properties>
-        <spring-boot.version>2.7.18</spring-boot.version>
-        <java.version>11</java.version>
-        <maven.compiler.source>11</maven.compiler.source>
-        <maven.compiler.target>11</maven.compiler.target>
+        <java.version>17</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- Spring Boot 3.5.x 配套的 Spring Cloud / Spring Cloud Alibaba 版本 -->
+        <spring-cloud.version>2025.0.3</spring-cloud.version>
+        <spring-cloud-alibaba.version>2025.0.0.0</spring-cloud-alibaba.version>
+        <!-- allbs-excel 官方最新版仅支持 javax（Spring Boot 2）。这里使用仓库内自行适配的 Jakarta/Spring Boot 3 版本，
+             源码位于 libs/allbs-excel-sb3，构件位于 libs/maven-repo（见 libs/README.md） -->
+        <allbs-excel.version>3.3.1-SB3</allbs-excel.version>
     </properties>
 
     <dependencyManagement>
         <dependencies>
+            <!-- Nacos 注册中心容器为 2.2.0，而 SCA 2025.0.0.0 默认携带 nacos-client 3.0.3（与 2.x 服务端跨大版本，
+                 会导致配置中心读取为空）。按官方 issue #4098 的建议固定为 2.5.1，保持与现有 Nacos 2.x 服务端兼容。 -->
+            <dependency>
+                <groupId>com.alibaba.nacos</groupId>
+                <artifactId>nacos-client</artifactId>
+                <version>2.5.1</version>
+            </dependency>
+            <!-- Spring Cloud BOM（与 Spring Boot 3.5.x 配套） -->
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <!-- Spring Cloud Alibaba BOM：锁定 nacos 客户端与 spring-cloud 版本对应 -->
             <dependency>
                 <groupId>com.alibaba.cloud</groupId>
                 <artifactId>spring-cloud-alibaba-dependencies</artifactId>
-                <version>2021.0.5.0</version>
+                <version>${spring-cloud-alibaba.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -52,11 +70,11 @@
             <artifactId>spring-boot-starter-validation</artifactId>
         </dependency>
 
-        <!-- allbs-excel -->
+        <!-- allbs-excel（Jakarta / Spring Boot 3 适配版，由 libs/maven-repo 本地仓库提供） -->
         <dependency>
             <groupId>cn.allbs</groupId>
             <artifactId>allbs-excel</artifactId>
-            <version>3.3.0-javax</version>
+            <version>${allbs-excel.version}</version>
         </dependency>
 
         <!-- Lombok -->
@@ -73,7 +91,7 @@
             <version>5.8.25</version>
         </dependency>
 
-        <!-- Nacos 注册中心 + 配置中心 (版本由上方 alibaba BOM 管理，对应 Spring Cloud 2021.0.x) -->
+        <!-- Nacos 注册中心 + 配置中心 (版本由上方 alibaba BOM 管理，对应 Spring Cloud 2025.0.x / Boot 3.5.x) -->
         <dependency>
             <groupId>com.alibaba.cloud</groupId>
             <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
@@ -84,24 +102,44 @@
         </dependency>
     </dependencies>
 
+    <repositories>
+        <!-- 仓库内置的本地 Maven 仓库，提供自行适配的 allbs-excel Spring Boot 3 构件，保证 mvn clean package 可离线/可复现 -->
+        <repository>
+            <id>vendored-libs</id>
+            <name>Vendored libs (allbs-excel SB3)</name>
+            <url>file:///${project.basedir}/libs/maven-repo</url>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>false</enabled>
+            </snapshots>
+        </repository>
+    </repositories>
+
     <build>
         <finalName>excel-toolkit</finalName>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
-                <version>3.13.0</version>
                 <configuration>
-                    <source>11</source>
-                    <target>11</target>
+                    <release>17</release>
                     <encoding>UTF-8</encoding>
+                    <!-- JDK 23+ 默认关闭隐式注解处理，这里显式声明 Lombok 处理器，保证 JDK 25 等新版 JDK 下也能正常生成 getter/setter -->
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                            <version>${lombok.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
                 </configuration>
             </plugin>
 
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
-                <version>${spring-boot.version}</version>
                 <configuration>
                     <mainClass>com.toolkit.excel.ExcelToolKitApplication</mainClass>
                     <excludes>
@@ -111,13 +149,6 @@
                         </exclude>
                     </excludes>
                 </configuration>
-                <executions>
-                    <execution>
-                        <goals>
-                            <goal>repackage</goal>
-                        </goals>
-                    </execution>
-                </executions>
             </plugin>
         </plugins>
     </build>

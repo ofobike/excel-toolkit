@@ -4,17 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Excel Toolkit** — 基于 allbs-excel 库 (v3.3.0) 的 Excel 导入导出工具集。使用 Spring Boot + allbs-excel 注解驱动模型，通过 REST API 和 Web UI 演示所有功能。
+**Excel Toolkit** — 基于 allbs-excel 库 (v3.3.1-SB3，Jakarta / Spring Boot 3 适配版，见 `libs/README.md`) 的 Excel 导入导出工具集。使用 Spring Boot + allbs-excel 注解驱动模型，通过 REST API 和 Web UI 演示所有功能。
 
 ## Build & Run
 
 ```bash
 mvn clean package          # Build
-mvn spring-boot:run        # Run (http://localhost:8080)
+mvn spring-boot:run        # Run (http://localhost:8088)
 ./run.sh                   # Build and run script
 ```
 
-Java 11, Maven, Spring Boot 2.7.18.
+Java 17+, Maven, Spring Boot 3.5.16（Spring Cloud 2025.0.3 / Spring Cloud Alibaba 2025.0.0.0 / nacos-client 2.5.1）。
 
 ## Architecture
 
@@ -29,15 +29,15 @@ Java 11, Maven, Spring Boot 2.7.18.
 - `service/` — 测试数据生成、预览、异步导入、进度管理
 - `test/` — 独立测试类（main 方法），输出到 `D:/excel-output/`
 
-**入口：** `ExcelTestApplication.java`
+**入口：** `ExcelToolKitApplication.java`
 
 ## Testing
 
-1. **Web UI：** 启动后访问 `http://localhost:8080`
+1. **Web UI：** 启动后访问 `http://localhost:8088`
 2. **独立测试：** 运行 `src/main/java/com/toolkit/excel/test/` 下的 main 方法
 
 ## Key Dependencies
 
-- `cn.allbs:allbs-excel:3.3.0` — 核心库（注解处理）
+- `cn.allbs:allbs-excel:3.3.1-SB3` — 核心库（注解处理，Jakarta / Boot 3 适配版，由 `libs/maven-repo` 提供）
 - `cn.hutool:hutool-all:5.8.25` — 测试数据生成
-- `spring-boot-starter-validation` — 导入校验
+- `spring-boot-starter-validation` — 导入校验 (Jakarta Validation)

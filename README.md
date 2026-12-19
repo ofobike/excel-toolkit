@@ -16,7 +16,7 @@
 
 ### 环境要求
 
-- JDK 11+
+- JDK 17+（Spring Boot 3 最低要求；已在 JDK 25 下编译运行验证，Docker 运行环境为 JDK 21）
 - Maven 3.6+
 
 ### 构建与运行
@@ -26,7 +26,7 @@ mvn clean package
 mvn spring-boot:run
 ```
 
-访问 http://localhost:8080 打开测试页面。
+访问 http://localhost:8088 打开测试页面。
 
 ### 独立测试
 
@@ -71,11 +71,11 @@ demo:
 mvn spring-boot:run
 ```
 
-`application-dev.yml` 中端口为 `8088`。注：本项目依赖的 `allbs-excel:3.3.0-javax` 为 Java 17 字节码，构建与运行请使用 JDK 17 或 21（已在 JDK 21 下验证）。
+`application-dev.yml` 中端口为 `8088`。注：本项目已升级到 Spring Boot 3.5.16 + Java 17，使用自行适配 Jakarta 的 `allbs-excel:3.3.1-SB3`（源码与构件随仓库提供，见 `libs/README.md`），构建与运行请使用 JDK 17 及以上版本。
 
 ### 3. curl 验证
 
-启动日志中出现 `[Nacos Config] Load config[dataId=excel-backend.yaml, group=DEFAULT_GROUP] success` 后执行：
+启动日志出现 `Started ExcelToolKitApplication` 后执行：
 
 ```bash
 curl http://localhost:8088/api/nacos-config
@@ -119,11 +119,13 @@ src/main/java/com/toolkit/excel/
 ├── listener/            # 进度监听器
 ├── service/             # 业务服务
 ├── test/                # 独立测试类
-└── ExcelTestApplication.java
+└── ExcelToolKitApplication.java
 ```
 
-## 依赖
+## 依赖与版本
 
-- `cn.allbs:allbs-excel:3.3.0` — 核心库
+- Spring Boot 3.5.16（Java 17）
+- Spring Cloud 2025.0.3 + Spring Cloud Alibaba 2025.0.0.0
+- `com.alibaba.nacos:nacos-client:2.5.1` — 与现有 Nacos 2.2.0 服务端配套（SCA 2025.0.0.0 默认的 3.0.3 读取 2.x 服务端配置会为空，见 `pom.xml` 注释）
+- `cn.allbs:allbs-excel:3.3.1-SB3` — allbs-excel 3.3.0 的 Jakarta / Spring Boot 3 适配版（仓库内 `libs/allbs-excel-sb3` 源码 + `libs/maven-repo` 构件）
 - `cn.hutool:hutool-all:5.8.25` — 测试数据生成
-- Spring Boot 2.7.18
