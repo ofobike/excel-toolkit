@@ -1,6 +1,7 @@
 package com.toolkit.excel.service;
 
 import com.toolkit.excel.config.AiChatProperties;
+import com.toolkit.excel.config.AiLoggingAdvisor;
 import com.toolkit.excel.entity.ChatMessage;
 import com.toolkit.excel.entity.ChatSessionResponse;
 import com.toolkit.excel.entity.PersonInfo;
@@ -39,16 +40,22 @@ public class AiChatService {
     private final MessageChatMemoryAdvisor memoryAdvisor;
     private final AiChatProperties properties;   // 新增
     private final TokenUsageTracker usageTracker;
+    private final AssistantTools assistantTools;
+    private final AiLoggingAdvisor aiLoggingAdvisor;
 
     public AiChatService(ChatClient chatClient,
                          ChatMemory chatMemory,
                          AiChatProperties properties,
-                         TokenUsageTracker usageTracker) {   // 构造注入
+                         TokenUsageTracker usageTracker,
+                         AssistantTools assistantTools,
+                         AiLoggingAdvisor aiLoggingAdvisor) {
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.memoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
         this.properties = properties;
         this.usageTracker = usageTracker;
+        this.assistantTools = assistantTools;
+        this.aiLoggingAdvisor = aiLoggingAdvisor;
     }
 
     /**
@@ -317,5 +324,33 @@ public class AiChatService {
     /** 兼容 Usage 各版本返回 Integer/Long/基本数值类型 */
     private long toLong(Object value) {
         return value instanceof Number n ? n.longValue() : 0L;
+    }
+
+
+    /**
+     * 带工具调用的问答：
+     * 模型自己决定是否调用工具、调用哪个、传什么参数；
+     * Spring AI 负责执行 @Tool 方法，把结果回填给模型，模型再生成最终回答。
+     */
+    public String chatWithTools(String question) {
+        long start = System.currentTimeMillis();
+
+        ChatResponse response = executeWithRetry("tools", () -> chatClient.prompt()
+                .system("""
+                    你是一个可以调用工具的助手。
+                    根据用户问题，必要时调用可用工具获取信息，再基于工具结果回答。
+                    不要编造工具没有返回的数据；回答简洁，使用中文。
+                    """)
+                .user(question)
+                .advisors(aiLoggingAdvisor)   // ← 挂上日志 Advisor
+                .tools(assistantTools)
+                .options(ChatOptions.builder()
+                        .temperature(0.2)
+                        .build())
+                .call()
+                .chatResponse());
+
+        recordUsage("tools", response, System.currentTimeMillis() - start);
+        return response.getResult().getOutput().getText();
     }
 }

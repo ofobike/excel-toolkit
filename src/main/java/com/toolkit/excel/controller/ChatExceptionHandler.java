@@ -13,7 +13,8 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
         OpenAIChatController.class,
         ChatSessionController.class,
         StructuredChatController.class,
-        RagController.class
+        RagController.class,
+        ToolChatController.class
 })
 public class ChatExceptionHandler {
 
