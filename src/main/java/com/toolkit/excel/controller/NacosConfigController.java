@@ -29,7 +29,7 @@ public class NacosConfigController {
     /**
      * 返回当前生效的 demo.app 配置值（每次请求都从 @RefreshScope 代理读取最新值）
      */
-    @GetMapping
+    @GetMapping(value = "get")
     public ResponseEntity<?> getNacosConfig() {
         Map<String, Object> config = new LinkedHashMap<>();
         config.put("app-name", demoAppProperties.getAppName());

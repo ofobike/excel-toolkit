@@ -68,8 +68,14 @@ docker rm -f excel-backend
 ### 2.5 启动新容器
 
 ```powershell
-docker run -d --name excel-backend --network excel-net -p 8088:8088 -e NACOS_ADDR=nacos:8848 -v E:\AI\excel-toolkit\logs:/app/logs --restart unless-stopped excel-toolkit:1.0
-```
+docker run -d --name excel-backend --network excel-net -p 8088:8088 `
+  -e NACOS_ADDR=nacos:8848 `
+  -e SPRING_DATA_REDIS_HOST=redis `
+  -e SPRING_DATA_REDIS_PORT=6379 `
+  -e SERVER_PORT=8088 `
+  -v E:\AI\excel-toolkit\logs:/app/logs `
+  --restart unless-stopped excel-toolkit:1.0
+ ```
 
 参数说明：
 
