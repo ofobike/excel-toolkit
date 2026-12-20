@@ -10,10 +10,6 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class AiChatConfig {
 
-    /**
-     * 会话记忆：基于 Redis 仓储 + 滑动窗口限制保留消息条数。
-     * 仅供多轮会话接口按需挂载，不在 ChatClient 上全局注册。
-     */
     @Bean
     public ChatMemory chatMemory(ChatMemoryRepository repository, AiChatProperties properties) {
         return MessageWindowChatMemory.builder()
@@ -23,13 +19,12 @@ public class AiChatConfig {
     }
 
     /**
-     * ChatClient 只设置系统提示词。
-     * 不在这里注册 MessageChatMemoryAdvisor，避免单轮问答也被强制要求 conversationId；
-     * 多轮会话由 AiChatService 在每次调用时显式挂载 advisor。
+     * 只创建 ChatClient，不在这里 defaultSystem：
+     * system prompt 和 temperature 改为每次请求时从 AiChatProperties 读取，
+     * 这样 Nacos 动态修改后不需要重启服务。
      */
     @Bean
-    public ChatClient chatClient(ChatClient.Builder builder, AiChatProperties properties) {
-        return builder.defaultSystem(properties.getSystemPrompt())
-                .build();
+    public ChatClient chatClient(ChatClient.Builder builder) {
+        return builder.build();
     }
 }

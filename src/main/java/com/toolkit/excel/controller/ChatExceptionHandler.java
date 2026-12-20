@@ -9,7 +9,11 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 /**
  * 聊天接口统一异常处理：只作用于单轮与多轮聊天控制器，不影响其他 Excel 接口。
  */
-@RestControllerAdvice(assignableTypes = {OpenAIChatController.class, ChatSessionController.class})
+@RestControllerAdvice(assignableTypes = {
+        OpenAIChatController.class,
+        ChatSessionController.class,
+        StructuredChatController.class
+})
 public class ChatExceptionHandler {
 
     /**

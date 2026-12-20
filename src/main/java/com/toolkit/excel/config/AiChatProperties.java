@@ -2,16 +2,36 @@ package com.toolkit.excel.config;
 
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 
+/**
+ * AI 对话配置，绑定 Nacos 的 app.ai.* 配置。
+ * 加 @RefreshScope：Nacos 配置变更时重新创建该 Bean，实现动态刷新。
+ */
 @Data
 @Component
+@RefreshScope
 @ConfigurationProperties(prefix = "app.ai")
 public class AiChatProperties {
-    /** 系统提示词，可在 Nacos 中动态修改 */
-    private String systemPrompt = "你是一个简洁的中文助手，回答控制在 100 字以内。";
+
+    /** 系统提示词模板，支持 {role}、{style} 变量 */
+    private String systemPrompt = "你是{role}，{style}。回答控制在 100 字以内。";
+
+    /** 角色设定，填充 systemPrompt 的 {role} */
+    private String role = "简洁的中文助手";
+
+    /** 回复风格，填充 systemPrompt 的 {style} */
+    private String style = "语气友好、条理清晰";
+
+    /** 用户提示词模板，{question} 为用户问题占位符 */
+    private String userTemplate = "{question}";
+
+    /** 采样温度：0~1，越低越稳定，越高越发散 */
+    private Double temperature = 0.3;
+
     /** 会话记忆配置 */
     private Memory memory = new Memory();
 

@@ -1,11 +1,16 @@
 package com.toolkit.excel.service;
 
+import com.toolkit.excel.config.AiChatProperties;
 import com.toolkit.excel.entity.ChatMessage;
 import com.toolkit.excel.entity.ChatSessionResponse;
+import com.toolkit.excel.entity.PersonInfo;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.MessageType;
+import org.springframework.ai.chat.prompt.ChatOptions;
+import org.springframework.ai.converter.BeanOutputConverter;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 
@@ -23,11 +28,31 @@ public class AiChatService {
     private final ChatMemory chatMemory;
     /** 会话记忆 advisor 仅由多轮接口显式挂载，不注册为 Bean，避免污染单轮问答 */
     private final MessageChatMemoryAdvisor memoryAdvisor;
+    private final AiChatProperties properties;   // 新增
 
-    public AiChatService(ChatClient chatClient, ChatMemory chatMemory) {
+    public AiChatService(ChatClient chatClient,
+                         ChatMemory chatMemory,
+                         AiChatProperties properties) {   // 构造注入
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.memoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
+        this.properties = properties;
+    }
+
+    /**
+     * 统一构建 Prompt：system 角色模板 + user 模板 + 温度
+     * {role}/{style}/{question} 由 Spring AI 的 StringTemplate 渲染。
+     */
+    private ChatClient.ChatClientRequestSpec buildPrompt(String question) {
+        return chatClient.prompt()
+                .system(s -> s.text(properties.getSystemPrompt())
+                        .param("role", properties.getRole())
+                        .param("style", properties.getStyle()))
+                .user(u -> u.text(properties.getUserTemplate())
+                        .param("question", question))
+                .options(ChatOptions.builder()
+                        .temperature(properties.getTemperature())
+                        .build());
     }
 
     /**
@@ -37,10 +62,7 @@ public class AiChatService {
      * @return AI 回答
      */
     public String chat(String question) {
-        return chatClient.prompt()
-                .user(question)
-                .call()
-                .content();
+        return buildPrompt(question).call().content();
     }
 
     /**
@@ -49,10 +71,9 @@ public class AiChatService {
      */
     public ChatSessionResponse chatInSession(String conversationId, String question) {
         String cid = normalizeConversationId(conversationId);
-        String answer = chatClient.prompt()
+        String answer = buildPrompt(question)
                 .advisors(memoryAdvisor)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
-                .user(question)
                 .call()
                 .content();
         return new ChatSessionResponse(cid, question, answer);
@@ -101,10 +122,7 @@ public class AiChatService {
      * 单轮流式问答：返回文本增量流，不挂记忆 advisor
      */
     public Flux<String> streamChat(String question) {
-        return chatClient.prompt()
-                .user(question)
-                .stream()
-                .content();
+        return buildPrompt(question).stream().content();
     }
 
     /**
@@ -112,10 +130,9 @@ public class AiChatService {
      */
     public StreamSession streamInSession(String conversationId, String question) {
         String cid = normalizeConversationId(conversationId);
-        Flux<String> flux = chatClient.prompt()
+        Flux<String> flux = buildPrompt(question)
                 .advisors(memoryAdvisor)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
-                .user(question)
                 .stream()
                 .content();
         return new StreamSession(cid, flux);
@@ -123,5 +140,63 @@ public class AiChatService {
 
     /** 流式会话封装：会话 ID 与增量文本流 */
     public record StreamSession(String conversationId, Flux<String> deltaFlux) {
+    }
+
+    /**
+     * 结构化输出方式 1：ChatClient.entity(Class)
+     * Spring AI 会自动附加格式指令并反序列化。
+     */
+    public PersonInfo extractPerson(String question) {
+        return chatClient.prompt()
+                .system("""
+                    你是信息抽取助手，只根据用户提供的文本抽取信息。
+                    规则：
+                    1. 只返回符合要求的 JSON；
+                    2. 无法判断的字段返回 null，不要编造；
+                    3. 年龄必须是数字，爱好是字符串数组。
+                    """)
+                .user(question)
+                .call()
+                .entity(PersonInfo.class);
+    }
+
+    /**
+     * 结构化输出方式 2：抽取数组
+     * 用 ParameterizedTypeReference 保留泛型信息，避免 List<PersonInfo> 被擦除。
+     */
+    public List<PersonInfo> extractPersons(String question) {
+        return chatClient.prompt()
+                .system("""
+                    你是信息抽取助手，请从文本中抽取所有人物信息，返回 JSON 数组。
+                    无法判断的字段返回 null，不要编造。
+                    """)
+                .user(question)
+                .call()
+                .entity(new ParameterizedTypeReference<List<PersonInfo>>() {});
+    }
+
+    /**
+     * 结构化输出方式 3：手动使用 BeanOutputConverter（理解原理用）
+     * getFormat() 返回 JSON Schema + 格式说明，拼进 prompt 后自己调用 convert 解析。
+     */
+    public PersonInfo extractPersonWithConverter(String question) {
+        BeanOutputConverter<PersonInfo> converter = new BeanOutputConverter<>(PersonInfo.class);
+
+        String raw = chatClient.prompt()
+                .system(s -> s.text("""
+                    你是信息抽取助手。只输出 JSON，不要 Markdown 代码块，不要解释。
+                    请严格按以下格式说明输出：
+                    {format}
+                    """).param("format", converter.getFormat()))
+                .user(question)
+                .call()
+                .content();
+
+        try {
+            return converter.convert(raw);
+        } catch (Exception e) {
+            // 模型没有按格式返回时的友好兜底
+            throw new IllegalArgumentException("模型返回内容无法解析为结构化数据，请重试");
+        }
     }
 }
