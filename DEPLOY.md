@@ -73,6 +73,9 @@ docker run -d --name excel-backend --network excel-net -p 8088:8088 `
   -e SPRING_DATA_REDIS_HOST=redis `
   -e SPRING_DATA_REDIS_PORT=6379 `
   -e SERVER_PORT=8088 `
+  -e MILVUS_HOST=host.docker.internal `
+  -e SPRING_AI_VECTORSTORE_MILVUS_CLIENT_HOST=host.docker.internal `
+  --add-host=host.docker.internal:host-gateway `
   -v E:\AI\excel-toolkit\logs:/app/logs `
   --restart unless-stopped excel-toolkit:1.0
  ```

@@ -17,7 +17,7 @@ import java.util.Deque;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 基于内存滑动窗口的接口限流，仅对 /api/chat* 生效
+ * 基于内存滑动窗口的接口限流，仅对 /api/chat* 与 /api/rag* 生效
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 1)
@@ -34,7 +34,9 @@ public class ChatRateLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !request.getRequestURI().startsWith("/api/chat");
+        String uri = request.getRequestURI();
+        // 只对 AI 相关接口限流：聊天 + RAG
+        return !(uri.startsWith("/api/chat") || uri.startsWith("/api/rag"));
     }
 
     @Override
