@@ -2,9 +2,9 @@
 
 > **学习规则：** 每完成一项，把对应条目的 `[ ]` 改为 `[x]`，并按需补充学习笔记或验证记录。
 >
-> **更新时间：** 2026-12-20
+> **更新时间：** 2026-12-21
 >
-> **当前进度：** 已完成 15/22 项（基础接入与工程封装 + 阶段一问答基础 + 阶段二 RAG）；阶段三、阶段四待推进；建议下一步从阶段三的「用 @Tool 定义工具」开始。
+> **当前进度：** 已完成 18/22 项（基础接入与工程封装 + 阶段一问答基础 + 阶段二 RAG + 阶段三 Tool Calling）；阶段四待推进；建议下一步从阶段四的「Advisor 组合」开始。
 
 ## 已完成
 
@@ -32,9 +32,9 @@
 
 ## 阶段三：Tool Calling
 
-- [ ] 用 @Tool 定义工具（查时间/查订单/调用 Excel 导出接口等）—— 将本地方法注册为工具，让模型在合适时机发起调用。
-- [ ] 理解模型如何决定调用、传参与结果回填 —— 读懂工具调用的请求与响应过程，掌握参数描述和结果回传对模型决策的影响。
-- [ ] 多工具与调用失败处理 —— 支持多个工具协作，处理参数错误、超时与工具异常并给出可恢复的回复。
+- [x] 用 @Tool 定义工具（查时间/查订单/调用 Excel 导出接口等）—— 在 `service/AssistantTools.java` 中定义 4 个 `@Tool` 工具并注册到 `AiChatService.chatWithTools(question)`（`.tools(assistantTools)`）：`getCurrentTime`（时区可选，默认 `Asia/Shanghai`，非法时区返回可读参数错误）、`getNacosConfig`（读取 `DemoAppProperties` 的 app-name/version/feature-switch）、`searchKnowledgeBase`（复用 `RagService.query`，`topK` 1–5 默认 3，返回回答与引用来源）、`generateExcelSampleData`（复用 `TestDataService.generateUsers/Orders/Employees`，`count` 1–20 默认 3，返回 JSON 摘要超 800 字符截断，未知类型返回可读错误）。对外接口为 `POST /api/chat/tools/ask`（`ToolChatController`，返回 `ApiResponse<ChatResponse>`），`ChatExceptionHandler` 已加入该 Controller，`/api/chat*` 共用限流与请求日志。
+- [x] 理解模型如何决定调用、传参与结果回填 —— 请求时 Spring AI 把 `@Tool` description 与 `@ToolParam` 参数描述（含是否必填）提交给模型，模型返回工具调用后由框架反射执行方法，并把返回值作为工具消息回填，再次调用模型生成最终回答（`chatWithTools` 使用独立 system 提示 + `temperature=0.2`，走 `executeWithRetry("tools", ...)` 并 `recordUsage("tools", ...)`）。新增 `config/AiLoggingAdvisor.java`（实现 `CallAdvisor`，打印 `[AI_ADVISOR]` 请求/响应与耗时）与 `config/ToolCallLoggingAspect.java`（`@Around @Tool` 打印 `[TOOL_CALL] ▶/✔/✘` 参数、耗时、结果/异常，`pom.xml` 增加 `spring-boot-starter-aop`），结合后端日志可完整观察「模型决策 → 传参 → 工具执行 → 结果回填 → 最终回答」链路。
+- [x] 多工具与调用失败处理 —— 已验证多工具连续调用（如「Nacos 配置 + Excel 示例数据」「纽约时间 + 订单数据」）：模型拿到第一个工具结果后会继续调用下一个工具并汇总回答。失败处理方面，各工具内部 try/catch 捕获异常并返回错误字符串而不抛出，使模型能恢复对话：非法时区返回标准时区提示、未知数据类型返回可选类型提示、`count` 超出上限按 20 收敛（`topK` 超过 5 按 5 收敛）、知识库异常返回「知识库检索失败：…，请稍后重试或换个问法。」；模型可据此给出可读错误或重试建议。
 
 ## 阶段四：Spring AI Agent
 
@@ -82,3 +82,44 @@
 - 调参建议：当前 16 例测试集与单文档知识库下，0.4 召回效果最好且不误召回库外问题，可考虑将默认阈值下调至 0.4；0.6 过于严格，不建议。需要注意 0.4 会引入更多低相关片段（Q05 仅 2 条、Q14 仅 1 条，top1 分数 0.41–0.49），在更大知识库上可能增加噪声与 Token 成本，且样本量仅 16 例，后续应扩充测试集复验，并可接入 rerank 做更精细的排序。
 
 **评测基线：** 默认配置（topK=4、similarity-threshold=0.5）为 16 例 11 通过、通过率 68.8%、平均耗时约 3.7s；原始明细仅保存在本地被忽略的 `rag-eval-result-*.csv` 中，不提交仓库。
+
+## 附：阶段三 Tool Calling 实现与验证记录（2026-12-21）
+
+**涉及文件**
+
+- `src/main/java/com/toolkit/excel/service/AssistantTools.java`：4 个 `@Tool` 工具（`@ToolParam` 描述参数、是否必填）
+- `src/main/java/com/toolkit/excel/service/AiChatService.java`：新增 `chatWithTools(question)`
+- `src/main/java/com/toolkit/excel/controller/ToolChatController.java`：`POST /api/chat/tools/ask`
+- `src/main/java/com/toolkit/excel/controller/ChatExceptionHandler.java`：异常处理覆盖 `ToolChatController`
+- `src/main/java/com/toolkit/excel/config/AiLoggingAdvisor.java`：`CallAdvisor` 日志 Advisor
+- `src/main/java/com/toolkit/excel/config/ToolCallLoggingAspect.java`：`@Around @Tool` 工具调用日志切面（`pom.xml` 已加 `spring-boot-starter-aop`）
+
+**接口与调用链**
+
+- 接口：`POST /api/chat/tools/ask`，请求体 `ChatRequest`（`question` 经 Bean Validation 校验），返回 `ApiResponse<ChatResponse>`；`/api/chat*` 已有限流与请求日志。
+- 调用链：`chatWithTools` 使用独立 system 提示（必要时调用工具、不编造工具未返回的数据、中文简洁回答）+ user 问题 + `.advisors(aiLoggingAdvisor)` + `.tools(assistantTools)` + `temperature=0.2`；走 `executeWithRetry("tools", ...)` 与 `recordUsage("tools", ...)`（Token 统计场景为 `tools`）。
+
+**4 个工具能力**
+
+| 工具 | 参数 | 返回与错误处理 |
+| --- | --- | --- |
+| `getCurrentTime` | `timeZone` 可选，默认 `Asia/Shanghai` | 返回 `yyyy-MM-dd HH:mm:ss` 格式的当前时间；非法时区返回「参数错误：不支持的时区 …，请使用标准时区，如 Asia/Shanghai、America/New_York」 |
+| `getNacosConfig` | 无 | 读取 `DemoAppProperties`，返回 `app-name`、`version`、`feature-switch`；异常返回「读取 Nacos 配置失败：…」 |
+| `searchKnowledgeBase` | `question` 必填；`topK` 可选，1–5 默认 3 | 调用 `RagService.query(question, k)`，返回回答并附「引用来源」（标题 + score）；异常返回「知识库检索失败：…，请稍后重试或换个问法。」 |
+| `generateExcelSampleData` | `dataType` 必填：`users`/`orders`/`employees`；`count` 可选，1–20 默认 3 | 调用 `TestDataService.generateUsers/generateOrders/generateEmployees`，返回类型、数量与 JSON 摘要（超过 800 字符截断并标注 `...(截断)`）；未知类型返回「参数错误：不支持的数据类型 …，可选 users / orders / employees」 |
+
+**日志格式与观察方式**
+
+- `AiLoggingAdvisor`（实现 `CallAdvisor`，仅非流式）：`[AI_ADVISOR] 请求 → question=… messages=…`、`[AI_ADVISOR] 响应 ← cost=…ms answer=…`，用于观察单次请求/响应与整体耗时。
+- `ToolCallLoggingAspect`（AOP 拦截 `@Tool` 注解方法）：`[TOOL_CALL] ▶ 类名.方法名 args=…`、`[TOOL_CALL] ✔ 类名.方法名 cost=…ms result=…`、`[TOOL_CALL] ✘ 类名.方法名 cost=…ms error=…`，用于确认模型选了哪个工具、传了什么参数、耗时及返回/异常。
+- 业务日志：`AssistantTools` 内也会打印 `[TOOL_CALL]` 关键参数与结果；`AiChatService` 打印 `[AI_CALL] scene=tools cost=…ms`，重试时打印 `[AI_RETRY] scene=tools`。
+- 观察方式：调用 `/api/chat/tools/ask` 后查看 `excel-backend` 控制台日志，典型顺序为：`[AI_ADVISOR] 请求` → 若干 `[TOOL_CALL] ▶/✔`（按模型决策顺序出现）→ `[AI_ADVISOR] 响应`；将日志中的工具入参/结果与最终 answer 对照，即可验证「模型决策 → 传参 → 结果回填 → 最终回答」的完整过程。
+
+**实验结论**
+
+- 工具选择与传参：模型能依据 `@Tool` description 判断是否调用及调用哪个工具，并依据 `@ToolParam` 描述选择参数（如询问配置调用 `getNacosConfig`，需要测试数据调用 `generateExcelSampleData` 并传入对应 `dataType`）。
+- 结果回填：工具执行结果回填后，模型基于真实返回值生成最终回答，未编造工具未返回的数据。
+- 多工具连续调用：已验证同一问题下连续调用多个工具的场景（「Nacos 配置 + Excel 示例数据」「纽约时间 + 订单数据」），模型拿到前一个工具结果后会继续发起下一次工具调用并汇总回答。
+- 失败处理：非法时区、未知数据类型、数量上限、知识库异常均返回可读错误字符串而不是抛出异常中断对话（`count` 按 1–20、`topK` 按 1–5 收敛）；模型可据此向用户说明原因或建议更换参数重试，具备可恢复性。
+
+**阶段小结：** 阶段三 3 项全部完成，累计进度 18/22 项；阶段四 4 项待推进，建议从「Advisor 组合」开始（可将现有 `AiLoggingAdvisor` 与记忆、RAG 等 Advisor 组合并观察执行顺序）。
