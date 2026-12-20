@@ -4,22 +4,31 @@ import com.toolkit.excel.config.AiChatProperties;
 import com.toolkit.excel.entity.ChatMessage;
 import com.toolkit.excel.entity.ChatSessionResponse;
 import com.toolkit.excel.entity.PersonInfo;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.MessageType;
+import org.springframework.ai.chat.metadata.Usage;
+import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.converter.BeanOutputConverter;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientResponseException;
 import reactor.core.publisher.Flux;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 @Service
 public class AiChatService {
+
+    private static final Logger log = LoggerFactory.getLogger(AiChatService.class);
 
     /** conversationId 合法格式：1-64 位字母、数字、下划线或连字符，防止非法 key 写入 Redis */
     private static final Pattern CONVERSATION_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
@@ -29,14 +38,17 @@ public class AiChatService {
     /** 会话记忆 advisor 仅由多轮接口显式挂载，不注册为 Bean，避免污染单轮问答 */
     private final MessageChatMemoryAdvisor memoryAdvisor;
     private final AiChatProperties properties;   // 新增
+    private final TokenUsageTracker usageTracker;
 
     public AiChatService(ChatClient chatClient,
                          ChatMemory chatMemory,
-                         AiChatProperties properties) {   // 构造注入
+                         AiChatProperties properties,
+                         TokenUsageTracker usageTracker) {   // 构造注入
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.memoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
         this.properties = properties;
+        this.usageTracker = usageTracker;
     }
 
     /**
@@ -62,7 +74,11 @@ public class AiChatService {
      * @return AI 回答
      */
     public String chat(String question) {
-        return buildPrompt(question).call().content();
+        long start = System.currentTimeMillis();
+        ChatResponse response = executeWithRetry("chat",
+                () -> buildPrompt(question).call().chatResponse());
+        recordUsage("chat", response, System.currentTimeMillis() - start);
+        return response.getResult().getOutput().getText();
     }
 
     /**
@@ -71,11 +87,15 @@ public class AiChatService {
      */
     public ChatSessionResponse chatInSession(String conversationId, String question) {
         String cid = normalizeConversationId(conversationId);
-        String answer = buildPrompt(question)
-                .advisors(memoryAdvisor)
-                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
-                .call()
-                .content();
+        long start = System.currentTimeMillis();
+        ChatResponse response = executeWithRetry("session",
+                () -> buildPrompt(question)
+                        .advisors(memoryAdvisor)
+                        .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
+                        .call()
+                        .chatResponse());
+        recordUsage("session", response, System.currentTimeMillis() - start);
+        String answer = response.getResult().getOutput().getText();
         return new ChatSessionResponse(cid, question, answer);
     }
 
@@ -122,7 +142,14 @@ public class AiChatService {
      * 单轮流式问答：返回文本增量流，不挂记忆 advisor
      */
     public Flux<String> streamChat(String question) {
-        return buildPrompt(question).stream().content();
+        long start = System.currentTimeMillis();
+        return buildPrompt(question)
+                .stream()
+                .chatResponse()
+                .timeout(properties.getStreamTimeout())   // 超过时间无数据就超时
+                .doOnNext(resp -> recordUsageIfPresent("stream", resp, System.currentTimeMillis() - start))
+                .map(resp -> resp.getResult().getOutput().getText())
+                .filter(text -> text != null && !text.isEmpty());
     }
 
     /**
@@ -130,11 +157,16 @@ public class AiChatService {
      */
     public StreamSession streamInSession(String conversationId, String question) {
         String cid = normalizeConversationId(conversationId);
+        long start = System.currentTimeMillis();
         Flux<String> flux = buildPrompt(question)
                 .advisors(memoryAdvisor)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
                 .stream()
-                .content();
+                .chatResponse()
+                .timeout(properties.getStreamTimeout())
+                .doOnNext(resp -> recordUsageIfPresent("session-stream", resp, System.currentTimeMillis() - start))
+                .map(resp -> resp.getResult().getOutput().getText())
+                .filter(text -> text != null && !text.isEmpty());
         return new StreamSession(cid, flux);
     }
 
@@ -198,5 +230,92 @@ public class AiChatService {
             // 模型没有按格式返回时的友好兜底
             throw new IllegalArgumentException("模型返回内容无法解析为结构化数据，请重试");
         }
+    }
+
+    /**
+     * 判断异常是否值得重试：网络异常、超时、429、5xx 重试；
+     * 参数错误/4xx（除 429）不重试。
+     */
+    private boolean isRetryable(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof ResourceAccessException
+                    || current instanceof java.net.SocketTimeoutException
+                    || current instanceof java.net.ConnectException) {
+                return true;
+            }
+            if (current instanceof RestClientResponseException rce) {
+                int status = rce.getStatusCode().value();
+                if (status == 429 || status >= 500) {
+                    return true;
+                }
+            }
+            String msg = current.getMessage();
+            if (msg != null && (msg.contains("429") || msg.contains("timeout")
+                    || msg.contains("Too Many Requests"))) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * 阻塞调用带重试：指数退避
+     */
+    private <T> T executeWithRetry(String scene, Supplier<T> action) {
+        AiChatProperties.Retry cfg = properties.getRetry();
+        int maxAttempts = Math.max(1, cfg.getMaxAttempts());
+        long backoff = Math.max(0, cfg.getBackoffMillis());
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                return action.get();
+            } catch (RuntimeException e) {
+                if (attempt >= maxAttempts || !isRetryable(e)) {
+                    log.warn("[AI_RETRY] scene={} 停止重试 attempt={}/{} error={}",
+                            scene, attempt, maxAttempts, e.getMessage());
+                    throw e;
+                }
+                log.warn("[AI_RETRY] scene={} attempt={}/{} 失败，{}ms 后重试 error={}",
+                        scene, attempt, maxAttempts, backoff, e.getMessage());
+                try {
+                    Thread.sleep(backoff);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                backoff = backoff * 2;
+            }
+        }
+        throw new IllegalStateException("重试逻辑异常");
+    }
+
+    private void recordUsage(String scene, ChatResponse response, long costMs) {
+        Usage usage = (response != null && response.getMetadata() != null)
+                ? response.getMetadata().getUsage() : null;
+        if (usage != null) {
+            usageTracker.record(scene, usage);
+        }
+        log.info("[AI_CALL] scene={} cost={}ms", scene, costMs);
+    }
+
+    /** 流式场景：只有在有 usage 的 chunk 才记录，避免每个 chunk 重复计数 */
+    /** 流式场景：只有在有 usage 的 chunk 才记录，避免每个 chunk 重复计数 */
+    private void recordUsageIfPresent(String scene, ChatResponse response, long costMs) {
+        if (response == null || response.getMetadata() == null) return;
+        Usage usage = response.getMetadata().getUsage();
+        if (usage == null) return;
+
+        long total = toLong(usage.getTotalTokens());
+        if (total <= 0) return;
+
+        usageTracker.record(scene, usage);
+        log.info("[AI_CALL] scene={} cost={}ms", scene, costMs);
+    }
+
+    /** 兼容 Usage 各版本返回 Integer/Long/基本数值类型 */
+    private long toLong(Object value) {
+        return value instanceof Number n ? n.longValue() : 0L;
     }
 }

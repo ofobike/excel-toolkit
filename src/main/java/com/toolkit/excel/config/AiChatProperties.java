@@ -42,4 +42,30 @@ public class AiChatProperties {
         /** 会话过期时间，每次写入后刷新 */
         private Duration ttl = Duration.ofDays(7);
     }
-}
+
+    /** 流式调用超时：超过该时间没有新数据就终止 */
+    private Duration streamTimeout = Duration.ofSeconds(120);
+
+    /** 重试配置 */
+    private Retry retry = new Retry();
+
+    /** 限流配置 */
+    private RateLimit rateLimit = new RateLimit();
+
+    @Data
+    public static class Retry {
+        /** 最大尝试次数（含首次） */
+        private int maxAttempts = 3;
+        /** 首次退避毫秒数，之后按 2 倍递增 */
+        private long backoffMillis = 500;
+    }
+
+    @Data
+    public static class RateLimit {
+        /** 是否开启限流 */
+        private boolean enabled = true;
+        /** 时间窗口内最多请求次数 */
+        private int limit = 20;
+        /** 时间窗口 */
+        private Duration window = Duration.ofMinutes(1);
+    }}
