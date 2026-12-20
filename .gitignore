@@ -43,3 +43,6 @@ build/
 .worktrees/
 logs/
 *.hprof
+
+### RAG 评测临时产物 ###
+rag-eval-result-*.csv
