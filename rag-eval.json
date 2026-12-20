@@ -1,0 +1,98 @@
+[
+  {
+    "id": "Q01",
+    "question": "Spring AI 多轮会话记忆是怎么实现的？",
+    "expectedKeywords": ["MessageChatMemoryAdvisor", "conversationId", "RedisChatMemoryRepository"],
+    "expectSource": true
+  },
+  {
+    "id": "Q02",
+    "question": "会话记忆的滑动窗口保留多少条消息？过期时间是多少？",
+    "expectedKeywords": ["20 条", "20条", "7 天", "7天", "TTL"],
+    "expectSource": true
+  },
+  {
+    "id": "Q03",
+    "question": "SSE 流式输出的事件协议是什么？",
+    "expectedKeywords": ["meta", "delta", "done", "error"],
+    "expectSource": true
+  },
+  {
+    "id": "Q04",
+    "question": "流式输出为什么需要心跳？",
+    "expectedKeywords": ["心跳", "ping", "断开"],
+    "expectSource": true
+  },
+  {
+    "id": "Q05",
+    "question": "结构化输出用到了哪些核心类和方法？",
+    "expectedKeywords": ["BeanOutputConverter", "entity", "ParameterizedTypeReference"],
+    "expectSource": true
+  },
+  {
+    "id": "Q06",
+    "question": "Prompt 工程里的温度参数起什么作用？",
+    "expectedKeywords": ["temperature", "温度", "随机"],
+    "expectSource": true
+  },
+  {
+    "id": "Q07",
+    "question": "Nacos 里的提示词修改后怎么做到动态刷新？",
+    "expectedKeywords": ["RefreshScope", "ConfigurationProperties", "Nacos"],
+    "expectSource": true
+  },
+  {
+    "id": "Q08",
+    "question": "接口限流超过阈值会返回什么状态码和提示？",
+    "expectedKeywords": ["429", "请求过于频繁"],
+    "expectSource": true
+  },
+  {
+    "id": "Q09",
+    "question": "API Key 怎么做到不写进代码和配置文件？",
+    "expectedKeywords": ["环境变量", "OPENAI_API_KEY", "SPRING_AI_OPENAI_API_KEY"],
+    "expectSource": true
+  },
+  {
+    "id": "Q10",
+    "question": "请求日志里的 traceId 作用是什么？",
+    "expectedKeywords": ["traceId", "MDC", "链路"],
+    "expectSource": true
+  },
+  {
+    "id": "Q11",
+    "question": "前端 axios 封装里拦截器做了什么？",
+    "expectedKeywords": ["拦截器", "Authorization", "Bearer", "response.data"],
+    "expectSource": true
+  },
+  {
+    "id": "Q12",
+    "question": "前端 useAsyncData 解决了什么问题？",
+    "expectedKeywords": ["useAsyncData", "loading", "requestId", "竞态"],
+    "expectSource": true
+  },
+  {
+    "id": "Q13",
+    "question": "前端容器叫什么名字，映射到宿主机哪个端口？",
+    "expectedKeywords": ["sqlbot-web", "9090", "excel-net"],
+    "expectSource": true
+  },
+  {
+    "id": "Q14",
+    "question": "后端为什么升级到 Spring Boot 3，用的什么版本和 Java 版本？",
+    "expectedKeywords": ["3.5", "Java 17", "Spring AI", "jakarta"],
+    "expectSource": true
+  },
+  {
+    "id": "Q15",
+    "question": "公司食堂几点开饭？",
+    "expectedKeywords": ["没有找到相关内容"],
+    "expectSource": false
+  },
+  {
+    "id": "Q16",
+    "question": "明天上海天气怎么样？",
+    "expectedKeywords": ["没有找到相关内容"],
+    "expectSource": false
+  }
+]
