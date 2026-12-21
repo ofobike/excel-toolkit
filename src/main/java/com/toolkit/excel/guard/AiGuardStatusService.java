@@ -6,7 +6,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
@@ -15,8 +14,8 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 护栏状态查询：返回当前 uid 的配置、缓存 key 数、今日账本与令牌桶剩余令牌；
- * 功能 1/2/3 字段全部保留，Redis 异常时降级展示不阻断接口。
+ * 护栏状态查询：返回当前 uid 的配置、缓存 key 数、令牌桶剩余令牌与日预算账本（已用/剩余）；
+ * 功能 1/2/3/4 字段全部保留，Redis 异常时降级展示不阻断接口。
  */
 @Service
 public class AiGuardStatusService {
@@ -25,22 +24,23 @@ public class AiGuardStatusService {
 
     private static final DateTimeFormatter TIME_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final DateTimeFormatter DAY_FORMAT =
-            DateTimeFormatter.ofPattern("yyyyMMdd");
 
     private final StringRedisTemplate redisTemplate;
     private final AiGuardProperties properties;
     private final AiAnswerCacheService cacheService;
     private final AiTokenBucketService tokenBucketService;
+    private final AiBudgetLedgerService budgetLedgerService;
 
     public AiGuardStatusService(StringRedisTemplate redisTemplate,
                                 AiGuardProperties properties,
                                 AiAnswerCacheService cacheService,
-                                AiTokenBucketService tokenBucketService) {
+                                AiTokenBucketService tokenBucketService,
+                                AiBudgetLedgerService budgetLedgerService) {
         this.redisTemplate = redisTemplate;
         this.properties = properties;
         this.cacheService = cacheService;
         this.tokenBucketService = tokenBucketService;
+        this.budgetLedgerService = budgetLedgerService;
     }
 
     public Map<String, Object> status(String uid) {
@@ -76,12 +76,29 @@ public class AiGuardStatusService {
         }
         result.put("rateBuckets", rateBuckets);
 
-        result.put("serverTime", LocalDateTime.now().format(TIME_FORMAT));
-
-        String today = LocalDate.now().format(DAY_FORMAT);
-        String budgetKey = properties.getBudgetKeyPrefix() + uid + ":" + today;
+        // 功能 4：日预算配置与当前 uid 今日账本（已用/剩余）
+        result.put("budgetEnabled", properties.isBudgetEnabled());
+        result.put("budgetScenes", properties.getBudgetScenes());
+        result.put("budgetTtlSeconds", properties.getBudgetTtl() == null
+                ? 0L : properties.getBudgetTtl().toSeconds());
+        String budgetKey = budgetLedgerService.todayKey(uid);
         result.put("budgetKey", budgetKey);
-        result.put("todayBudgetUsed", readDouble(budgetKey));
+        double todayBudgetUsed;
+        double todayBudgetRemaining;
+        try {
+            todayBudgetUsed = budgetLedgerService.getTodayUsed(uid);
+            todayBudgetRemaining = budgetLedgerService.getRemaining(uid);
+        } catch (Exception e) {
+            // 账本服务内部已降级，这里再兜底，保证状态接口不因 Redis 异常失败
+            log.warn("[AI_GUARD] 读取日预算账本状态失败 uid={} key={} error={}",
+                    uid, budgetKey, e.getMessage());
+            todayBudgetUsed = 0D;
+            todayBudgetRemaining = Math.max(0D, properties.getDailyBudgetTokens());
+        }
+        result.put("todayBudgetUsed", todayBudgetUsed);
+        result.put("todayBudgetRemaining", todayBudgetRemaining);
+
+        result.put("serverTime", LocalDateTime.now().format(TIME_FORMAT));
 
         boolean redisOk = true;
         int cacheKeyCount = 0;
@@ -102,15 +119,5 @@ public class AiGuardStatusService {
         result.put("cacheKeyCount", cacheKeyCount);
         result.put("sampleCacheKeys", sampleKeys);
         return result;
-    }
-
-    private double readDouble(String key) {
-        try {
-            String value = redisTemplate.opsForValue().get(key);
-            return value == null ? 0D : Double.parseDouble(value);
-        } catch (Exception e) {
-            log.warn("[AI_GUARD] 读取预算账本失败 key={} error={}", key, e.getMessage());
-            return 0D;
-        }
     }
 }

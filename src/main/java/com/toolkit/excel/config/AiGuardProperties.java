@@ -13,7 +13,7 @@ import java.util.List;
  * 成本与稳定性护栏配置，绑定 Nacos 的 app.ai.guard.*
  * 功能 1/2 使用 enabled、cache*、uid* 相关配置；
  * 功能 3 使用 rateLimitEnabled、rateLimitScenes、rateKeyPrefix、rateCapacity、rateRefillSeconds；
- * 预算字段为后续功能预留。
+ * 功能 4 使用 budgetEnabled、budgetScenes、budgetTtl、dailyBudgetTokens、budgetKeyPrefix。
  */
 @Data
 @Component
@@ -35,6 +35,15 @@ public class AiGuardProperties {
 
     /** 日预算账本 key 前缀（功能 4 使用） */
     private String budgetKeyPrefix = "ai:budget:";
+
+    /** 每日预算闸开关（功能 4 使用，默认开启） */
+    private boolean budgetEnabled = true;
+
+    /** 开启每日预算闸的接口场景（功能 4 使用）：chat（/api/chat/ask）、rag（/api/rag/query） */
+    private List<String> budgetScenes = new ArrayList<>(List.of("chat", "rag"));
+
+    /** 日预算账本 TTL（自愈，默认保留 2 天） */
+    private Duration budgetTtl = Duration.ofDays(2);
 
     /** 令牌桶 key 前缀（功能 3 使用） */
     private String rateKeyPrefix = "ai:rate:";
@@ -60,6 +69,6 @@ public class AiGuardProperties {
     /** 令牌桶补充间隔秒数（功能 3 使用，每 rateRefillSeconds 秒补充 1 个令牌；<=0 表示不补充） */
     private int rateRefillSeconds = 60;
 
-    /** 每个用户每日 Token 预算（功能 4 使用） */
+    /** 每个用户每日 Token 预算上限（功能 4 使用，按 Asia/Shanghai 自然日累计） */
     private double dailyBudgetTokens = 50000D;
 }

@@ -18,17 +18,20 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 护栏 AOP（功能 1/2/3）：
- * 只拦截单轮 chat 和旧 RAG query，做 Redis 回答缓存 + Redis 令牌桶限流；
+ * 护栏 AOP（功能 1/2/3/4，串行防护链）：
+ * 只拦截单轮 chat 和旧 RAG query，串联回答缓存 → 令牌桶限流 → 日预算闸 → 原方法 → 写缓存/记账；
  * 不改原 Controller，不拦截 /api/rag/versions/**，不影响版本化知识库与流式接口。
  *
  * <p>执行顺序（严格串行）：
- * ① 缓存命中直接返回（不消耗令牌）；
+ * ① 缓存命中直接返回（不消耗令牌、不扣预算）；
  * ② 缓存未命中后，若 enabled && rateLimitEnabled && rateLimitScenes 包含 scene，
- *    调用令牌桶 tryAcquire，不足抛 AiRateLimitException，允许则继续；
- * ③ 调用原方法 pjp.proceed()；
+ *    调用令牌桶 tryAcquire，不足抛 AiRateLimitException；
+ *    若 enabled && budgetEnabled && budgetScenes 包含 scene，调用预算闸 checkBudget，
+ *    不足抛 AiBudgetExceededException；
+ * ③ AiGuardContext.begin() 后调用原方法 pjp.proceed()（try/finally：读取本次累计 Token，
+ *    若 > 0 写入日预算账本，再清理 ThreadLocal，确保异常时也清理）；
  * ④ 成功响应写缓存。
- * 缓存关闭时仍会执行限流；问题为空时按原逻辑直接放行。</p>
+ * 缓存关闭时仍会执行限流与预算闸；问题为空时按原逻辑直接放行。</p>
  */
 @Aspect
 @Component
@@ -39,25 +42,28 @@ public class AiGuardAspect {
     private final AiGuardProperties properties;
     private final AiAnswerCacheService cacheService;
     private final AiTokenBucketService tokenBucketService;
+    private final AiBudgetLedgerService budgetLedgerService;
     private final ObjectMapper objectMapper;
 
     public AiGuardAspect(AiGuardProperties properties,
                          AiAnswerCacheService cacheService,
                          AiTokenBucketService tokenBucketService,
+                         AiBudgetLedgerService budgetLedgerService,
                          ObjectMapper objectMapper) {
         this.properties = properties;
         this.cacheService = cacheService;
         this.tokenBucketService = tokenBucketService;
+        this.budgetLedgerService = budgetLedgerService;
         this.objectMapper = objectMapper;
     }
 
-    /** 单轮问答 /api/chat/ask 缓存 + 限流 */
+    /** 单轮问答 /api/chat/ask 缓存 + 限流 + 日预算 */
     @Around("execution(* com.toolkit.excel.controller.OpenAIChatController.ask(..))")
     public Object aroundChatAsk(ProceedingJoinPoint pjp) throws Throwable {
         return handle(pjp, "chat");
     }
 
-    /** 旧版知识库问答 /api/rag/query 缓存 + 限流（不含 /api/rag/versions/query） */
+    /** 旧版知识库问答 /api/rag/query 缓存 + 限流 + 日预算（不含 /api/rag/versions/query） */
     @Around("execution(* com.toolkit.excel.controller.RagController.query(..))")
     public Object aroundRagQuery(ProceedingJoinPoint pjp) throws Throwable {
         return handle(pjp, "rag");
@@ -82,7 +88,7 @@ public class AiGuardAspect {
             }
         }
 
-        // 问题为空：保持原逻辑，不做缓存也不占用令牌
+        // 问题为空：保持原逻辑，不做缓存/限流/预算，也不占用令牌
         if (!StringUtils.hasText(question)) {
             return pjp.proceed();
         }
@@ -97,7 +103,7 @@ public class AiGuardAspect {
         if (cacheActive) {
             cacheKey = cacheService.buildKey(scene, uid, question, params);
 
-            // ① 缓存命中：直接返回，不调用模型，也不消耗令牌
+            // ① 缓存命中：直接返回，不调用模型，也不消耗令牌、不扣预算
             String cachedJson = cacheService.get(cacheKey);
             if (cachedJson != null) {
                 try {
@@ -127,13 +133,35 @@ public class AiGuardAspect {
             }
         }
 
+        // ② 继续执行日预算闸
+        boolean budgetActive = properties.isBudgetEnabled()
+                && properties.getBudgetScenes() != null
+                && properties.getBudgetScenes().contains(scene);
+        if (budgetActive) {
+            // checkBudget 内部记录 [AI_GUARD] budget=denied 日志并抛出 AiBudgetExceededException
+            budgetLedgerService.checkBudget(uid);
+        }
+
         if (cacheActive && cacheKey != null) {
             log.info("[AI_GUARD] cache=miss scene={} uid={} key={}",
                     scene, uid, cacheKey);
         }
 
-        // ③ 执行原方法
-        Object result = pjp.proceed();
+        // ③ 执行原方法，并在 finally 中把本次消耗 Token 写入日预算账本、清理 ThreadLocal
+        AiGuardContext.begin();
+        Object result;
+        try {
+            result = pjp.proceed();
+        } finally {
+            long tokens = AiGuardContext.getTokens();
+            try {
+                if (budgetActive && tokens > 0) {
+                    budgetLedgerService.recordTokens(uid, scene, tokens);
+                }
+            } finally {
+                AiGuardContext.clear();
+            }
+        }
 
         // ④ 仅缓存成功且 data 非空的响应
         if (cacheActive && cacheKey != null
