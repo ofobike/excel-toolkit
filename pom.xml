@@ -137,6 +137,12 @@
             <artifactId>spring-boot-starter-aop</artifactId>
         </dependency>
 
+
+        <!-- PDF/Word 解析（TikaDocumentReader） -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-tika-document-reader</artifactId>
+        </dependency>
     </dependencies>
 
     <repositories>
