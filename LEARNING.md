@@ -4,7 +4,7 @@
 >
 > **更新时间：** 2026-12-21
 >
-> **当前进度：** 已完成 19/22 项（基础接入与工程封装 + 阶段一问答基础 + 阶段二 RAG + 阶段三 Tool Calling + 阶段四 Advisor 组合）；阶段四其余 3 项待推进；建议下一步从「多步骤编排 / Spring AI Alibaba Graph / 多 Agent」开始。
+> **当前进度：** 已完成 19/22 项（基础接入与工程封装 + 阶段一问答基础 + 阶段二 RAG + 阶段三 Tool Calling + 阶段四 Advisor 组合）；阶段四其余 3 项待推进；建议下一步从「多 Agent / 安全护栏与评估增强」开始。
 
 ## 已完成
 
@@ -41,6 +41,7 @@
 - [x] Advisor 组合 —— 理解并组合日志、记忆、RAG、安全等 Advisor，掌握请求处理链的顺序与生效方式。实现说明：日志与顺序追踪由 `config/AiLoggingAdvisor`（`CallAdvisor`，order=0，打印 `[AI_ADVISOR]` 请求/响应/耗时）和 `config/AiTraceAdvisor`（`CallAdvisor`，order=10，打印 `[AI_TRACE]` before/after 验证顺序）承担；`config/AiStreamLoggingAdvisor` 实现 `StreamAdvisor`，流式场景打印 `[AI_STREAM_ADVISOR]`（`CallAdvisor` 只拦截 `.call()`，`.stream()` 需要 `StreamAdvisor`）。`config/AiAdvisorConfig` 通过 builder 注册 `QuestionAnswerAdvisor` Bean，复用 `VectorStore` 与 `RagProperties` 的 `topK`/`similarityThreshold`；Spring AI 1.1.2 中其包路径为 `org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor`（`pom.xml` 引入 `spring-ai-advisors-vector-store`）。`AiChatService.chatWithAdvisors` 同时挂载 `aiLoggingAdvisor` + `aiTraceAdvisor` + `memoryAdvisor` + `questionAnswerAdvisor` 并传 `ChatMemory.CONVERSATION_ID`；`streamChat`/`streamInSession` 挂载流式 Advisor，`chatWithTools` 挂载日志与顺序追踪 Advisor。接口为 `POST /api/chat/advisors/ask`（`AdvisorChatController`），前端 `views/agent/AgentAdvisor.vue`（路由 `/agent/advisors`、`api/agent.js` 的 `askWithAdvisors`、`AgentLayout` 菜单「Advisor 组合」）支持多轮会话测试。Advisor 的 `order` 越小越靠外层，请求按 `order` 升序进入、响应按降序返回，日志中可见 `[AI_ADVISOR] 请求` → `[AI_TRACE] before` → `[AI_TRACE] after` → `[AI_ADVISOR] 响应`；本次覆盖日志、顺序追踪、记忆与 RAG，安全 Advisor 可沿用 `CallAdvisor`/`StreamAdvisor` 接口扩展。详见文末「阶段四 Advisor 组合实现与验证记录」。
 - [ ] MCP 与 Nacos MCP Registry（暂跳过/可选：Nacos 2.2.0 不支持 MCP Registry）—— 了解 MCP 协议与工具发现机制，能将外部 MCP 服务接入并完成注册/发现。
 - [ ] 多步骤编排 / Spring AI Alibaba Graph / 多 Agent —— 将复杂任务拆解为多步骤流程，了解 Graph 编排与多 Agent 协作方式。
+  - 手写编排与 Alibaba Graph 已完成，多 Agent 待完成（2026-12-21）：两版接口与前端页面均已落地，详见文末「附：阶段四多步骤编排（手写编排 + Spring AI Alibaba Graph）实现记录（2026-12-21）」；因多 Agent 尚未完成，整项保持未勾选，进度仍为 19/22。
 - [ ] 可观测、评估与安全护栏 —— 建立链路追踪、指标监控、评估集与安全护栏，保障 Agent 稳定可控。
   - 第一版已完成（2026-12-21）：链路追踪 traceId/MDC、内存指标与 `GET /api/chat/metrics`、RAG 评测集与脚本、Prompt 注入检测/安全 Advisor/日志脱敏/工具审计、流式空 chunk 修复等；因仍有缺口暂不勾选，详情与剩余缺口见文末「附：阶段四可观测与安全护栏第一版实现记录（2026-12-21）」。
 
@@ -260,3 +261,46 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8088/api/chat/advisors/ask 
 - `src/main/java/com/toolkit/excel/config/AiLoggingAdvisor.java`：请求/响应日志经 `SensitiveDataMasker.maskAndTruncate` 脱敏截断，响应额外记录 `answerChars`。
 - 流式空 chunk 修复：`AiChatService.extractChunkText` 在 `ChatResponse`/`result`/`output`/text 为空时返回空串，再由 `filter` 过滤，避免 Reactor `map` 返回 null 触发 NPE；单轮与多轮流式均使用。
 - 剩余缺口：后端无真实鉴权；Controller 仍使用 `@CrossOrigin(origins = "*")`；工具调用缺少白名单/敏感工具审批/审计持久化与查询；响应内容未脱敏（无输出护栏，仅日志脱敏）；上传文件缺少魔数/内容类型校验；无 Token 预算/配额与超限降级；流式请求命中注入时在建立流前直接抛异常，缺少 SSE 流内友好拦截提示；安全检测仍以正则/关键词为主，指标为单实例内存统计，未接入 Micrometer/Prometheus。
+
+## 附：阶段四多步骤编排（手写编排 + Spring AI Alibaba Graph）实现记录（2026-12-21）
+
+> 说明：阶段四第 3 项包含手写编排、Alibaba Graph 与多 Agent；当前手写编排与 Graph 版均已完成并可分别调用，多 Agent 尚未完成，故清单第 3 项保持未勾选，进度保持 19/22。
+
+### 1. 手写多步骤编排
+
+**涉及文件**
+
+- 后端 `src/main/java/com/toolkit/excel/entity/WorkflowResponse.java`：`record WorkflowResponse(question, intent, steps, answer)`，返回原始问题、识别意图（逗号分隔）、步骤记录与最终回答。
+- 后端 `src/main/java/com/toolkit/excel/service/AgentWorkflowService.java`：
+  - `classifyAll(question)`：基于关键词做多意图分类，收集全部命中意图而非命中即返回；支持 `TIME`（几点/时间/日期/星期）、`CONFIG`（Nacos/配置/版本/开关）、`KNOWLEDGE`（知识库/文档/记忆/rag/怎么实现/是什么）、`DATA`（生成/测试数据/用户数据/订单），均未命中归为 `CHAT`。
+  - `executeAll` / `executeIntent`：按意图逐个执行，单个工具异常捕获为「步骤执行失败：…」不影响其他步骤继续执行；`TIME` 调 `AssistantTools.getCurrentTime(null)`，`CONFIG` 调 `getNacosConfig()`，`KNOWLEDGE` 调 `RagService.query(question, 3)`，`DATA` 调 `generateExcelSampleData(orders/users, 3)`，`CHAT` 不调用工具。
+  - `summarize(question, intentText, observation)`：使用独立 system 提示要求按子步骤结果分别说明、失败如实说明、不编造数据，`temperature=0.2`，汇总生成最终回答。
+  - `run(question)`：入口先经 `PromptSecurityGuard.assertSafeUserInput` 做注入检测，再依次执行 classify → execute → summarize，输出 `[WORKFLOW]` 日志（classify/execute/summarize 均带 traceId）。
+- 后端 `src/main/java/com/toolkit/excel/controller/WorkflowChatController.java`：`POST /api/chat/workflow/ask`，请求体 `ChatRequest`（`question` 经 Bean Validation 校验），返回 `ApiResponse<WorkflowResponse>`；`ChatExceptionHandler` 已纳入该 Controller。
+- 前端 `src/views/agent/AgentWorkflow.vue`：多步编排测试页，展示识别意图、执行步骤与最终回答，提供示例、清空与重试；`src/api/agent.js` 新增 `askWorkflow`；`src/router/index.js` 新增 `/agent/workflow`（name `AgentWorkflow`，title `多步编排`）；`src/layouts/AgentLayout.vue` 菜单「对话能力」新增「多步编排」。
+
+**测试覆盖与日志**
+
+- 覆盖单工具（时间/配置/知识库/数据）、双工具组合（`TIME+CONFIG`，如「现在几点了？顺便查一下 Nacos 配置的版本号」）、知识库检索、闲聊（`CHAT` 不调用工具）以及 Prompt 注入拦截（命中注入特征直接拒绝）。
+- 日志关键字 `[WORKFLOW]`：`step=classify intents=...`、`execute intent=... observationChars=...`、`summarize intentCount=... answerChars=...`，均带 `traceId`。
+
+### 2. Spring AI Alibaba Graph 版
+
+**依赖与涉及文件**
+
+- 后端 `pom.xml`：新增 `com.alibaba.cloud.ai:spring-ai-alibaba-graph-core:1.1.2.0`。
+- 后端 `src/main/java/com/toolkit/excel/service/WorkflowGraphService.java`：
+  - 启动时用 `StateGraph` + `compile()` 构建并编译 `CompiledGraph`；状态基于 `OverAllState`，`question/intents/intentText/route/observation/answer` 使用 `ReplaceStrategy`，`steps` 使用 `AppendStrategy` 追加。
+  - 节点：`classify`（复用 `classifyAll`，多意图路由 `MULTI`，否则按 `TIME/CONFIG/KNOWLEDGE/DATA/CHAT` 路由）、`time`、`config`、`knowledge`、`data`、`chat`、`multi`（逐个执行多意图）、`summarize`（复用 `summarize`）。
+  - 边：`START → classify`，`classify` 通过 `addConditionalEdges` 按 `route` 条件路由到各分支，各分支统一 `→ summarize → END`。
+  - 每次 `run` 先经 `PromptSecurityGuard` 校验，并用 `RunnableConfig.builder().threadId(UUID.randomUUID().toString())` 生成新 `threadId`，避免图执行状态复用；`compiledGraph.invoke(Map.of("question", question), config)` 后读取 `OverAllState` 组装 `WorkflowResponse`，异常包装为 `IllegalStateException("工作流执行失败：…")`。
+  - 日志关键字 `[WORKFLOW_GRAPH]`：classify、各执行节点、multi、summarize 与执行失败均带 `traceId`。
+- 后端 `src/main/java/com/toolkit/excel/controller/WorkflowGraphController.java`：`POST /api/chat/workflow/graph/ask`，请求/响应结构同手写版，返回 `ApiResponse<WorkflowResponse>`；`ChatExceptionHandler` 已纳入该 Controller。
+- 前端 `src/views/agent/AgentWorkflowGraph.vue`：Graph 编排测试页，展示识别意图、Graph 节点执行步骤与最终回答，提供示例、清空与重试；`src/api/agent.js` 新增 `askWorkflowGraph`；`src/router/index.js` 新增 `/agent/workflow-graph`（name `AgentWorkflowGraph`，title `Graph 编排`）；`src/layouts/AgentLayout.vue` 菜单新增「Graph 编排」。
+
+**与手写版关系**
+
+- 两版并存互不覆盖：手写版为 `/api/chat/workflow/ask` 与 `/agent/workflow`，Graph 版为 `/api/chat/workflow/graph/ask` 与 `/agent/workflow-graph`。
+- Graph 版复用 `AgentWorkflowService` 的 `classifyAll`、`executeIntent`、`summarize`（共享工具调用与汇总逻辑），仅将编排方式替换为状态图与条件路由；状态图中 `steps` 由 `AppendStrategy` 汇总，`observation` 在单意图分支为单工具结果、`multi` 分支为多工具结果拼接，最终由 `summarize` 生成回答。
+
+**阶段小结：** 手写编排与 Alibaba Graph 版已完成，多 Agent 待完成；阶段四第 3 项保持未勾选，累计进度保持 19/22，下一步建议「多 Agent / 安全护栏与评估增强」。
