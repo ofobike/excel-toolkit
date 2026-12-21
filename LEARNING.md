@@ -23,10 +23,10 @@
 
 ## 阶段二：RAG
 
-- [x] 文档解析（txt/md，PDF/Word 用 Tika）—— 实现 md/txt 文档上传与解析：`POST /api/rag/upload` 仅接受 `.md`/`.markdown`/`.txt`，按 UTF-8 读取、去掉 UTF-8 BOM、校验空内容，文件名为 title；同时保留 `POST /api/rag/ingest` 文本 JSON 入库。PDF/Word 的 Tika 解析暂未接入，后续在 Controller 层按后缀扩展即可。
+- [x] 文档解析（txt/md，PDF/Word 用 Tika）—— 实现 md/txt 与 PDF/Word 文档上传与解析：`POST /api/rag/upload` 支持 `.md`/`.markdown`/`.txt` 与 `.pdf`/`.doc`/`.docx`，文件名为 title；md/txt 仍按 UTF-8 读取、去掉 UTF-8 BOM、保留 Markdown 标题结构，空内容报错；PDF/Word 通过 `pom.xml` 新增的 `spring-ai-tika-document-reader` 在 `RagController` 中用 `TikaDocumentReader` 提取文本，限制 20MB，对扫描版/空文本、解析失败分别给出可读提示；同时保留 `POST /api/rag/ingest` 文本 JSON 入库。
 - [x] 切片策略 —— 先按 Markdown 一级/二级标题（`#`/`##`）切大段并跳过目录链接行，保留标题行；段内再用 `TokenTextSplitter` 按 `app.rag.chunk-size=400` 切分（`###` 及以下保留在正文里由 Token 切分）。每个切片生成稳定且可复现的 chunkId（`sha256(title:序号)` 前 32 位），写入 title/section 元数据，并输出 `[RAG_CHUNK]` 统计 chunks/avg/max/min 字符数。当前未启用重叠窗口，重叠切片可后续通过 splitter 参数扩展对比。
-- [x] Embedding 与向量库（SimpleVectorStore → pgvector/Redis）—— 实际落地为「硅基流动 Embedding + Milvus」：`qwen3.7-text-embedding-flash`（1024 维，需与 collection `rag_docs` 的 `embedding-dimension` 一致），索引 IVF_FLAT、度量 COSINE；按 `embedding-batch-size=20` 分批写入（适配平台单次 embedding 上限）。文档注册表存 Redis（`rag:doc:{sha256(title)}` → 内容哈希 + chunkIds），内容未变跳过入库（幂等），内容变化则先删旧向量再写新向量，避免重复数据。
-- [x] 召回调优（topK/阈值/rerank）—— 检索走 `SearchRequest.topK + similarityThreshold`，请求可传 `topK`（上限 20），阈值取 Nacos `app.rag.similarity-threshold`（`@RefreshScope` 动态刷新）。已完成 topK=2/4/8 与阈值 0.4/0.5/0.6 的对比实验（见文末「RAG 评测与参数对比」）；rerank 尚未接入，当前结论是阈值是影响召回通过率的主因。
+- [x] Embedding 与向量库（SimpleVectorStore → pgvector/Redis）—— 实际落地为「硅基流动 Embedding + Milvus」：`qwen3.7-text-embedding-flash`（1024 维，需与 collection `rag_docs` 的 `embedding-dimension` 一致），索引 IVF_FLAT、度量 COSINE；按 `embedding-batch-size=20` 分批写入（适配平台单次 embedding 上限）。文档注册表存 Redis（`rag:doc:{sha256(title)}` → 内容哈希 + chunkIds），内容未变跳过入库（幂等），内容变化则先删旧向量再写新向量，避免重复数据。文档管理已实现：后端 `GET /api/rag/documents` 从 Redis 注册表返回文档列表（title/contentHash/chunks，按 title 排序），`DELETE /api/rag/documents?title=` 删除该文档在 Milvus 中的全部 chunk 并删除 Redis 注册表（`synchronized` 与入库互斥）；前端 `AgentRag.vue` 新增文档列表、刷新与删除（删除前确认，删除后刷新列表并清理引用该文档的旧回答），`src/api/agent.js` 新增 `getRagDocuments`/`deleteRagDocument`，并修复 `src/utils/request.js` 中 DELETE 请求 `params` 丢失导致 `title` 无法传递的问题。
+- [x] 召回调优（topK/阈值/rerank）—— 检索走 `SearchRequest.topK + similarityThreshold`，请求可传 `topK`（上限 20），阈值取 Nacos `app.rag.similarity-threshold`（`@RefreshScope` 动态刷新）。已完成 topK=2/4/8 与阈值 0.4/0.5/0.6 的对比实验（见文末「RAG 评测与参数对比」）；rerank 尚未接入，当前结论是阈值是影响召回通过率的主因。用户实测：上传桌面 PDF 简历并问答，阈值调至 0.4 后召回正常。
 - [x] 引用来源与兜底 —— 响应 `sources` 返回 chunkId/title/snippet/score（score 保留 4 位小数），snippet 按问题关键词滑动窗口截取（默认 200 字）；Prompt 要求只依据【参考资料】回答并用 `[来源: 标题]` 标注依据，上下文按 `maxContextChars=4000` 截断。检索结果为空或全部低于阈值时直接返回兜底话术「知识库中没有找到相关内容，请先上传文档或换个问法。」，不调用模型，节省 Token 与耗时；模型调用带指数退避重试并记录 `[RAG_QUERY]` 命中数/检索耗时/模型耗时与 Token 用量。
 - [x] 效果评估 —— 建立 `rag-eval.json` 测试集（16 例，含 2 例知识库外问题用于验证兜底）与 `scripts/rag-eval.ps1` 评测脚本（PowerShell 7 运行，HTTP 调用 `/api/rag/query`，统计关键词命中 + 来源存在性，输出通过率、平均耗时、明细 CSV）。评测指标：通过 = 答案或来源片段命中任一 expectedKeywords，且 sources 数量符合 expectSource（false 时要求无来源）；结果导出 `rag-eval-result-*.csv`（已加入 .gitignore）。
 
@@ -123,3 +123,21 @@
 - 失败处理：非法时区、未知数据类型、数量上限、知识库异常均返回可读错误字符串而不是抛出异常中断对话（`count` 按 1–20、`topK` 按 1–5 收敛）；模型可据此向用户说明原因或建议更换参数重试，具备可恢复性。
 
 **阶段小结：** 阶段三 3 项全部完成，累计进度 18/22 项；阶段四 4 项待推进，建议从「Advisor 组合」开始（可将现有 `AiLoggingAdvisor` 与记忆、RAG 等 Advisor 组合并观察执行顺序）。
+
+## 附：RAG 文档管理与 PDF/Word 解析记录（2026-12-21）
+
+**涉及文件**
+
+- 后端 `pom.xml`：新增 `spring-ai-tika-document-reader` 依赖
+- 后端 `src/main/java/com/toolkit/excel/controller/RagController.java`：`.pdf`/`.doc`/`.docx` 走 `TikaDocumentReader` 解析（20MB 上限，扫描版/空文本、解析失败给出提示），新增 `GET /api/rag/documents`、`DELETE /api/rag/documents?title=`
+- 后端 `src/main/java/com/toolkit/excel/service/RagService.java`：新增 `listDocuments()` 与 `deleteDocument(title)`（删除 Milvus chunk + Redis 注册表）
+- 后端 `src/main/java/com/toolkit/excel/entity/RagDocumentInfo.java`：文档列表项 `record(title, contentHash, chunks)`
+- 前端 `src/views/agent/AgentRag.vue`：新增知识库文档列表、刷新、删除
+- 前端 `src/api/agent.js`：新增 `getRagDocuments`、`deleteRagDocument`
+- 前端 `src/utils/request.js`：修复 DELETE 请求 `params` 丢失问题
+
+**验证记录**
+
+- 用户实测上传桌面 PDF 简历并进行知识库问答，将 Nacos `app.rag.similarity-threshold` 调至 0.4 后召回正常。
+- md/txt 仍按 UTF-8 读取并保留 Markdown 结构；PDF/Word 解析受 20MB 大小限制，扫描版或空文档会提示「未能从文件中提取到文本，可能是扫描版 PDF 或空文档」，解析异常提示「文件解析失败：…」。
+- 前端文档列表展示标题、切片数与内容哈希，支持刷新与删除；删除文档后同步清理 Milvus 向量与 Redis 注册表，并刷新列表。
