@@ -1,7 +1,8 @@
 package com.toolkit.excel.test;
 
+import com.toolkit.excel.excel.entity.ProductWithImageDTO;
+
 import cn.allbs.excel.handle.ImageWriteHandler;
-import com.toolkit.excel.entity.ProductWithImageDTO;
 import com.alibaba.excel.EasyExcel;
 
 import javax.imageio.ImageIO;

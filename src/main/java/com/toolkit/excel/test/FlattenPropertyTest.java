@@ -1,8 +1,9 @@
 package com.toolkit.excel.test;
 
-import com.toolkit.excel.entity.FlattenPropertyExampleDTO;
-import com.toolkit.excel.entity.nested.Department;
-import com.toolkit.excel.entity.nested.Leader;
+import com.toolkit.excel.excel.entity.FlattenPropertyExampleDTO;
+import com.toolkit.excel.excel.entity.nested.Department;
+import com.toolkit.excel.excel.entity.nested.Leader;
+
 import cn.allbs.excel.util.FlattenFieldProcessor;
 import com.alibaba.excel.EasyExcel;
 

@@ -1,5 +1,7 @@
 package com.toolkit.excel.test;
 
+import com.toolkit.excel.excel.entity.nested.Department;
+
 import cn.allbs.excel.annotation.ConditionalFormat;
 import cn.allbs.excel.handle.ConditionalFormatWriteHandler;
 import com.alibaba.excel.EasyExcel;
