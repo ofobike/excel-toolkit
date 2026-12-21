@@ -15,7 +15,9 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
         StructuredChatController.class,
         RagController.class,
         ToolChatController.class,
-        AdvisorChatController.class
+        AdvisorChatController.class,
+        WorkflowChatController.class,
+        WorkflowGraphController.class
 })
 public class ChatExceptionHandler {
 
