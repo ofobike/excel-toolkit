@@ -4,7 +4,7 @@
 >
 > **更新时间：** 2026-12-21
 >
-> **当前进度：** 已完成 18/22 项（基础接入与工程封装 + 阶段一问答基础 + 阶段二 RAG + 阶段三 Tool Calling）；阶段四待推进；建议下一步从阶段四的「Advisor 组合」开始。
+> **当前进度：** 已完成 19/22 项（基础接入与工程封装 + 阶段一问答基础 + 阶段二 RAG + 阶段三 Tool Calling + 阶段四 Advisor 组合）；阶段四其余 3 项待推进；建议下一步从「MCP 与 Nacos MCP Registry」开始。
 
 ## 已完成
 
@@ -38,7 +38,7 @@
 
 ## 阶段四：Spring AI Agent
 
-- [ ] Advisor 组合 —— 理解并组合日志、记忆、RAG、安全等 Advisor，掌握请求处理链的顺序与生效方式。
+- [x] Advisor 组合 —— 理解并组合日志、记忆、RAG、安全等 Advisor，掌握请求处理链的顺序与生效方式。实现说明：日志与顺序追踪由 `config/AiLoggingAdvisor`（`CallAdvisor`，order=0，打印 `[AI_ADVISOR]` 请求/响应/耗时）和 `config/AiTraceAdvisor`（`CallAdvisor`，order=10，打印 `[AI_TRACE]` before/after 验证顺序）承担；`config/AiStreamLoggingAdvisor` 实现 `StreamAdvisor`，流式场景打印 `[AI_STREAM_ADVISOR]`（`CallAdvisor` 只拦截 `.call()`，`.stream()` 需要 `StreamAdvisor`）。`config/AiAdvisorConfig` 通过 builder 注册 `QuestionAnswerAdvisor` Bean，复用 `VectorStore` 与 `RagProperties` 的 `topK`/`similarityThreshold`；Spring AI 1.1.2 中其包路径为 `org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor`（`pom.xml` 引入 `spring-ai-advisors-vector-store`）。`AiChatService.chatWithAdvisors` 同时挂载 `aiLoggingAdvisor` + `aiTraceAdvisor` + `memoryAdvisor` + `questionAnswerAdvisor` 并传 `ChatMemory.CONVERSATION_ID`；`streamChat`/`streamInSession` 挂载流式 Advisor，`chatWithTools` 挂载日志与顺序追踪 Advisor。接口为 `POST /api/chat/advisors/ask`（`AdvisorChatController`），前端 `views/agent/AgentAdvisor.vue`（路由 `/agent/advisors`、`api/agent.js` 的 `askWithAdvisors`、`AgentLayout` 菜单「Advisor 组合」）支持多轮会话测试。Advisor 的 `order` 越小越靠外层，请求按 `order` 升序进入、响应按降序返回，日志中可见 `[AI_ADVISOR] 请求` → `[AI_TRACE] before` → `[AI_TRACE] after` → `[AI_ADVISOR] 响应`；本次覆盖日志、顺序追踪、记忆与 RAG，安全 Advisor 可沿用 `CallAdvisor`/`StreamAdvisor` 接口扩展。详见文末「阶段四 Advisor 组合实现与验证记录」。
 - [ ] MCP 与 Nacos MCP Registry —— 了解 MCP 协议与工具发现机制，能将外部 MCP 服务接入并完成注册/发现。
 - [ ] 多步骤编排 / Spring AI Alibaba Graph / 多 Agent —— 将复杂任务拆解为多步骤流程，了解 Graph 编排与多 Agent 协作方式。
 - [ ] 可观测、评估与安全护栏 —— 建立链路追踪、指标监控、评估集与安全护栏，保障 Agent 稳定可控。
@@ -141,3 +141,88 @@
 - 用户实测上传桌面 PDF 简历并进行知识库问答，将 Nacos `app.rag.similarity-threshold` 调至 0.4 后召回正常。
 - md/txt 仍按 UTF-8 读取并保留 Markdown 结构；PDF/Word 解析受 20MB 大小限制，扫描版或空文档会提示「未能从文件中提取到文本，可能是扫描版 PDF 或空文档」，解析异常提示「文件解析失败：…」。
 - 前端文档列表展示标题、切片数与内容哈希，支持刷新与删除；删除文档后同步清理 Milvus 向量与 Redis 注册表，并刷新列表。
+
+## 附：阶段四 Advisor 组合实现与验证记录（2026-12-21）
+
+**涉及文件**
+
+- 后端
+  - `src/main/java/com/toolkit/excel/config/AiLoggingAdvisor.java`：阶段三已新增，本轮接入组合链；实现 `CallAdvisor`，`order=0`，打印 `[AI_ADVISOR] 请求 → question=… messages=…` 与 `[AI_ADVISOR] 响应 ← cost=…ms answer=…`。
+  - `src/main/java/com/toolkit/excel/config/AiTraceAdvisor.java`：实现 `CallAdvisor`，`order=10`，打印 `[AI_TRACE] before, order=10` / `[AI_TRACE] after, order=10`，用于验证 Advisor 嵌套顺序。
+  - `src/main/java/com/toolkit/excel/config/AiStreamLoggingAdvisor.java`：实现 `StreamAdvisor`（`adviseStream`），打印 `[AI_STREAM_ADVISOR] 流式请求开始`、`[AI_STREAM_ADVISOR] 流式完成 cost=…ms`，异常打印 `[AI_STREAM_ADVISOR] 流式异常: …`；每个 chunk 仅在 DEBUG 级别打印 `chunk received`。
+  - `src/main/java/com/toolkit/excel/config/AiAdvisorConfig.java`：注册 `QuestionAnswerAdvisor` Bean，通过 `QuestionAnswerAdvisor.builder(vectorStore)` 构造并设置 `SearchRequest` 的 `topK`/`similarityThreshold`（复用 `VectorStore` 与 `RagProperties`）；Spring AI 1.1.2 中包路径为 `org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor`，构造器为包级私有，必须用 builder；`pom.xml` 引入 `spring-ai-advisors-vector-store`。
+  - `src/main/java/com/toolkit/excel/controller/AdvisorChatController.java`：新增 `POST /api/chat/advisors/ask`，请求体 `ChatRequest`（`question` 必填，`conversationId` 可选），返回 `ApiResponse<ChatSessionResponse>`；`ChatExceptionHandler` 已覆盖该 Controller。
+  - `src/main/java/com/toolkit/excel/service/AiChatService.java`：
+    - `chatWithAdvisors(conversationId, question)`：同时挂载 `aiLoggingAdvisor`、`aiTraceAdvisor`、`memoryAdvisor`、`questionAnswerAdvisor`，通过 `.advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))` 传入会话 ID；独立 system 提示、`temperature=0.2`、场景为 `advisors`，走统一重试与 Token 统计。
+    - `streamChat` / `streamInSession`：挂载 `aiStreamLoggingAdvisor`（多轮同时挂 `memoryAdvisor` 并传入会话 ID）。
+    - `chatWithTools`：挂载 `aiLoggingAdvisor` + `aiTraceAdvisor`。
+- 前端
+  - `src/views/agent/AgentAdvisor.vue`：Advisor 组合测试页，展示当前会话 ID，支持多轮自动携带 `conversationId`、新会话与失败重试。
+  - `src/api/agent.js`：新增 `askWithAdvisors(question, conversationId)`，调用 `/api/chat/advisors/ask`。
+  - `src/router/index.js`：在 `/agent` 下新增子路由 `advisors`（完整路径 `/agent/advisors`，name `AgentAdvisor`，meta.title `Advisor 组合`）。
+  - `src/layouts/AgentLayout.vue`：在「对话能力」菜单中增加「Advisor 组合」。
+
+**请求处理链与顺序规则**
+
+- `order` 越小越靠外层：请求沿链按 `order` 升序进入（外层先执行前置逻辑），响应沿链按 `order` 降序返回（内层先执行后置逻辑）。
+- 本项目中 `AiLoggingAdvisor(order=0)` 位于 `AiTraceAdvisor(order=10)` 外层，因此二者日志顺序固定为 `[AI_ADVISOR] 请求` → `[AI_TRACE] before` → `[AI_TRACE] after` → `[AI_ADVISOR] 响应`。`memoryAdvisor`、`questionAnswerAdvisor` 也按各自 order 参与同一条链：记忆 Advisor 负责读取/写入会话历史，RAG Advisor 在模型调用前检索并把参考资料拼进 Prompt。
+- 非流式 `.call()` 使用 `CallAdvisor`；流式 `.stream()` 使用 `StreamAdvisor`，因此流式日志由 `AiStreamLoggingAdvisor` 单独承担。
+
+**接口与前端路由**
+
+- 接口：`POST /api/chat/advisors/ask`，统一返回 `ApiResponse<ChatSessionResponse>`，`data` 包含 `conversationId`、`question`、`answer`。
+- 请求体示例：
+
+```json
+{
+  "question": "Spring AI 多轮会话记忆是怎么实现的？",
+  "conversationId": "可选，不传由后端生成"
+}
+```
+
+- 前端路由：`/agent/advisors`（菜单「对话能力 → Advisor 组合」）。首次提问不带 `conversationId`，前端保存响应返回的 `conversationId` 并在下一轮自动携带；点击「新会话」清空会话 ID 与消息记录。
+- 注意：组合接口的响应只返回 `conversationId`/`question`/`answer`，RAG 检索结果由 `QuestionAnswerAdvisor` 注入 Prompt，不单独返回 `sources`。
+
+**测试方式**
+
+1. 启动后端（Redis、Milvus、Nacos 就绪），确保知识库中已有文档（可先通过「知识库问答」页上传 `BASICS_KNOWLEDGE.md`）。
+2. 启动前端，进入 `/agent/advisors`（菜单「对话能力 → Advisor 组合」），输入知识库相关问题发送，再追问一轮，确认页面会话 ID 保持不变且回答能利用上文。
+3. 直接调用接口验证（端口按本地后端实际配置调整）：
+
+```powershell
+$body = @{ question = 'Spring AI 多轮会话记忆是怎么实现的？' } | ConvertTo-Json
+$first = Invoke-RestMethod -Method Post -Uri http://localhost:8088/api/chat/advisors/ask -ContentType 'application/json' -Body $body
+$first.data
+
+$body2 = @{ question = '它和普通多轮接口有什么区别？'; conversationId = $first.data.conversationId } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://localhost:8088/api/chat/advisors/ask -ContentType 'application/json' -Body $body2
+```
+
+4. 流式验证：调用 `/api/chat/stream?question=…` 或 `/api/chat/session/stream?question=…&conversationId=…`（或前端「流式对话」页），确认日志出现 `[AI_STREAM_ADVISOR]`。
+5. 工具调用验证：调用 `POST /api/chat/tools/ask`，确认同时出现 `[AI_ADVISOR]` 与 `[AI_TRACE]`。
+6. 观察 `excel-backend` 控制台（或日志文件）中的 Advisor 日志，对照上述顺序与耗时。
+
+**观察日志**
+
+- 非流式组合接口的典型日志顺序：
+
+```text
+[AI_ADVISOR] 请求 → question=... messages=...
+[AI_TRACE] before, order=10
+[AI_TRACE] after, order=10
+[AI_ADVISOR] 响应 ← cost=...ms answer=...
+[AI_CALL] scene=advisors cost=...ms
+```
+
+- 日志中 `[AI_ADVISOR] 请求` 最先、`[AI_ADVISOR] 响应` 最后，`[AI_TRACE] before/after` 夹在中间，用于验证 `order=0` 在外层、`order=10` 在内层，以及请求升序进入、响应降序返回。
+- 流式日志：
+
+```text
+[AI_STREAM_ADVISOR] 流式请求开始
+（DEBUG 级别）[AI_STREAM_ADVISOR] chunk received
+[AI_STREAM_ADVISOR] 流式完成 cost=...ms
+```
+
+异常时输出 `[AI_STREAM_ADVISOR] 流式异常: ...`。工具调用场景在 `[AI_ADVISOR]` 与 `[AI_TRACE]` 之间还会出现 `[TOOL_CALL]` 工具执行日志。
+
+**阶段小结：** 阶段四第 1 项「Advisor 组合」完成，累计进度 19/22 项；阶段四其余 3 项待推进，建议下一步从「MCP 与 Nacos MCP Registry」开始。
