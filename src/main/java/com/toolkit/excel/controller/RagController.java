@@ -1,6 +1,7 @@
 package com.toolkit.excel.controller;
 
 import com.toolkit.excel.entity.ApiResponse;
+import com.toolkit.excel.entity.RagDocumentInfo;
 import com.toolkit.excel.entity.RagIngestRequest;
 import com.toolkit.excel.entity.RagIngestResponse;
 import com.toolkit.excel.entity.RagQueryRequest;
@@ -25,7 +26,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * RAG 接口：文本入库、文件上传入库、检索问答
+ * RAG 接口：文本入库、文件上传入库、检索问答、文档管理
  */
 @RestController
 @RequestMapping("/api/rag")
@@ -34,13 +35,8 @@ public class RagController {
 
     private static final Logger log = LoggerFactory.getLogger(RagController.class);
 
-    /** 文本类文件：按 UTF-8 直接读取，保留 Markdown 标题结构 */
     private static final Set<String> TEXT_EXTENSIONS = Set.of(".md", ".markdown", ".txt");
-
-    /** 办公文档：用 Tika 提取纯文本 */
     private static final Set<String> TIKA_EXTENSIONS = Set.of(".pdf", ".doc", ".docx");
-
-    /** 办公文档大小限制：20MB */
     private static final long MAX_TIKA_FILE_SIZE = 20L * 1024 * 1024;
 
     private final RagService ragService;
@@ -92,11 +88,9 @@ public class RagController {
                     : "文件内容为空");
         }
 
-        // 用文件名作为 title（sources 里展示用）
         return ApiResponse.ok(ragService.ingest(filename, content));
     }
 
-    /** 文本文件：按 UTF-8 读取，去掉 BOM */
     private String readTextFile(MultipartFile file) throws IOException {
         String content = new String(file.getBytes(), StandardCharsets.UTF_8);
         if (content.startsWith("\uFEFF")) {
@@ -105,7 +99,6 @@ public class RagController {
         return content;
     }
 
-    /** PDF/Word：用 Spring AI 的 TikaDocumentReader 提取文本 */
     private String readWithTika(MultipartFile file, String filename) {
         try {
             TikaDocumentReader reader =
@@ -131,5 +124,18 @@ public class RagController {
     @PostMapping("/query")
     public ApiResponse<RagQueryResponse> query(@Valid @RequestBody RagQueryRequest request) {
         return ApiResponse.ok(ragService.query(request.question(), request.topK()));
+    }
+
+    /** 文档列表：从 Redis 注册表读取当前知识库里的文档 */
+    @GetMapping("/documents")
+    public ApiResponse<List<RagDocumentInfo>> documents() {
+        return ApiResponse.ok(ragService.listDocuments());
+    }
+
+    /** 删除文档：按 title 删 Milvus chunk + Redis 注册表 */
+    @DeleteMapping("/documents")
+    public ApiResponse<Void> deleteDocument(@RequestParam("title") String title) {
+        ragService.deleteDocument(title);
+        return ApiResponse.ok("文档已删除", null);
     }
 }

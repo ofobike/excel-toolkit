@@ -3,6 +3,7 @@ package com.toolkit.excel.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.toolkit.excel.config.AiChatProperties;
 import com.toolkit.excel.config.RagProperties;
+import com.toolkit.excel.entity.RagDocumentInfo;
 import com.toolkit.excel.entity.RagIngestResponse;
 import com.toolkit.excel.entity.RagQueryResponse;
 import com.toolkit.excel.entity.RagSource;
@@ -514,5 +515,57 @@ public class RagService {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 不可用", e);
         }
+    }
+
+    // ==================== 文档管理 ====================
+
+    /**
+     * 查询当前知识库里的所有文档（扫描 Redis 注册表）
+     * 注意：keys 命令适合演示/少量文档；生产环境建议用 SCAN 或数据库存注册表
+     */
+    public List<RagDocumentInfo> listDocuments() {
+        Set<String> keys = redisTemplate.keys(REGISTRY_KEY_PREFIX + "*");
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+
+        List<RagDocumentInfo> documents = new ArrayList<>();
+        for (String key : keys) {
+            DocRecord record = readRecord(key);
+            if (record == null || !StringUtils.hasText(record.title())) {
+                continue;
+            }
+            int chunks = record.chunkIds() == null ? 0 : record.chunkIds().size();
+            documents.add(new RagDocumentInfo(record.title(), record.contentHash(), chunks));
+        }
+
+        documents.sort(Comparator.comparing(RagDocumentInfo::title));
+        log.info("[RAG_LIST] documents={}", documents.size());
+        return documents;
+    }
+
+    /**
+     * 按 title 删除文档：删除 Milvus 里的全部 chunk + 删除 Redis 注册表
+     * synchronized 与 ingest 互斥，避免删除和上传并发冲突
+     */
+    public synchronized void deleteDocument(String title) {
+        if (!StringUtils.hasText(title)) {
+            throw new IllegalArgumentException("title 不能为空");
+        }
+        String safeTitle = title.trim();
+        String registryKey = REGISTRY_KEY_PREFIX + sha256(safeTitle);
+        DocRecord record = readRecord(registryKey);
+
+        if (record == null) {
+            throw new IllegalArgumentException("文档不存在：" + safeTitle);
+        }
+
+        int chunkCount = record.chunkIds() == null ? 0 : record.chunkIds().size();
+        if (record.chunkIds() != null && !record.chunkIds().isEmpty()) {
+            vectorStore.delete(record.chunkIds());
+        }
+        redisTemplate.delete(registryKey);
+
+        log.info("[RAG_DELETE] title={} deletedChunks={}", safeTitle, chunkCount);
     }
 }
