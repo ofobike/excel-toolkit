@@ -30,7 +30,8 @@ public class AiLoggingAdvisor implements CallAdvisor {
                 .orElse("");
 
         log.info("[AI_ADVISOR] 请求 → question={} messages={}",
-                question, request.prompt().getInstructions().size());
+                SensitiveDataMasker.maskAndTruncate(question, 200),
+                request.prompt().getInstructions().size());
 
         ChatClientResponse response = chain.nextCall(request);
 
@@ -41,8 +42,10 @@ public class AiLoggingAdvisor implements CallAdvisor {
                 && response.chatResponse().getResult().getOutput() != null) {
             answer = response.chatResponse().getResult().getOutput().getText();
         }
+        int answerChars = answer == null ? 0 : answer.length();
 
-        log.info("[AI_ADVISOR] 响应 ← cost={}ms answer={}", cost, answer);
+        log.info("[AI_ADVISOR] 响应 ← cost={}ms answerChars={} answer={}",
+                cost, answerChars, SensitiveDataMasker.maskAndTruncate(answer, 200));
         return response;
     }
 

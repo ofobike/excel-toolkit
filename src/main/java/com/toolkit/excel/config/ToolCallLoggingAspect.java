@@ -1,11 +1,13 @@
 package com.toolkit.excel.config;
 
+import com.toolkit.excel.service.AiMetricsTracker;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.stereotype.Component;
 
 import java.lang.reflect.Method;
@@ -20,6 +22,12 @@ public class ToolCallLoggingAspect {
 
     private static final Logger log = LoggerFactory.getLogger(ToolCallLoggingAspect.class);
 
+    private final AiMetricsTracker metricsTracker;
+
+    public ToolCallLoggingAspect(AiMetricsTracker metricsTracker) {
+        this.metricsTracker = metricsTracker;
+    }
+
     @Around("@annotation(org.springframework.ai.tool.annotation.Tool)")
     public Object logToolCall(ProceedingJoinPoint pjp) throws Throwable {
         MethodSignature signature = (MethodSignature) pjp.getSignature();
@@ -28,16 +36,24 @@ public class ToolCallLoggingAspect {
         String name = method.getDeclaringClass().getSimpleName() + "." + method.getName();
 
         long start = System.currentTimeMillis();
-        log.info("[TOOL_CALL] ▶ {} args={}", name, Arrays.toString(args));
+        log.info("[TOOL_AUDIT] ▶ traceId={} tool={} args={}",
+                MDC.get("traceId"), name,
+                SensitiveDataMasker.maskAndTruncate(Arrays.toString(args), 200));
 
         try {
             Object result = pjp.proceed();
-            log.info("[TOOL_CALL] ✔ {} cost={}ms result={}",
-                    name, System.currentTimeMillis() - start, result);
+            long cost = System.currentTimeMillis() - start;
+            metricsTracker.recordToolCall(name, true, cost);
+            log.info("[TOOL_AUDIT] ✔ traceId={} tool={} cost={}ms result={}",
+                    MDC.get("traceId"), name, cost,
+                    SensitiveDataMasker.maskAndTruncate(String.valueOf(result), 300));
             return result;
         } catch (Throwable e) {
-            log.warn("[TOOL_CALL] ✘ {} cost={}ms error={}",
-                    name, System.currentTimeMillis() - start, e.getMessage());
+            long cost = System.currentTimeMillis() - start;
+            metricsTracker.recordToolCall(name, false, cost);
+            log.warn("[TOOL_AUDIT] ✘ traceId={} tool={} cost={}ms error={}",
+                    MDC.get("traceId"), name, cost,
+                    SensitiveDataMasker.maskAndTruncate(e.getMessage(), 300));
             throw e;
         }
     }

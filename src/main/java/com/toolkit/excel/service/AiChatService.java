@@ -4,6 +4,8 @@ import com.toolkit.excel.config.AiChatProperties;
 import com.toolkit.excel.config.AiLoggingAdvisor;
 import com.toolkit.excel.config.AiStreamLoggingAdvisor;
 import com.toolkit.excel.config.AiTraceAdvisor;
+import com.toolkit.excel.config.PromptSafetyAdvisor;
+import com.toolkit.excel.config.PromptSecurityGuard;
 import com.toolkit.excel.entity.ChatMessage;
 import com.toolkit.excel.entity.ChatSessionResponse;
 import com.toolkit.excel.entity.PersonInfo;
@@ -47,6 +49,9 @@ public class AiChatService {
     private final AiTraceAdvisor aiTraceAdvisor;
     private final AiStreamLoggingAdvisor aiStreamLoggingAdvisor;
     private final QuestionAnswerAdvisor questionAnswerAdvisor;
+    private final AiMetricsTracker metricsTracker;
+    private final PromptSecurityGuard promptSecurityGuard;
+    private final PromptSafetyAdvisor promptSafetyAdvisor;
 
     public AiChatService(ChatClient chatClient,
                          ChatMemory chatMemory,
@@ -56,7 +61,10 @@ public class AiChatService {
                          AiLoggingAdvisor aiLoggingAdvisor,
                          AiTraceAdvisor aiTraceAdvisor,
                          AiStreamLoggingAdvisor aiStreamLoggingAdvisor,
-                         QuestionAnswerAdvisor questionAnswerAdvisor) {
+                         QuestionAnswerAdvisor questionAnswerAdvisor,
+                         AiMetricsTracker metricsTracker,
+                         PromptSecurityGuard promptSecurityGuard,
+                         PromptSafetyAdvisor promptSafetyAdvisor) {
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.memoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
@@ -67,6 +75,9 @@ public class AiChatService {
         this.aiTraceAdvisor = aiTraceAdvisor;
         this.aiStreamLoggingAdvisor = aiStreamLoggingAdvisor;
         this.questionAnswerAdvisor = questionAnswerAdvisor;
+        this.metricsTracker = metricsTracker;
+        this.promptSecurityGuard = promptSecurityGuard;
+        this.promptSafetyAdvisor = promptSafetyAdvisor;
     }
 
     /**
@@ -79,6 +90,7 @@ public class AiChatService {
                         .param("style", properties.getStyle()))
                 .user(u -> u.text(properties.getUserTemplate())
                         .param("question", question))
+                .advisors(promptSafetyAdvisor)
                 .options(ChatOptions.builder()
                         .temperature(properties.getTemperature())
                         .build());
@@ -120,7 +132,7 @@ public class AiChatService {
                         你是知识库问答助手，回答简洁，使用中文，不要编造资料外内容。
                         """)
                 .user(question)
-                .advisors(aiLoggingAdvisor, aiTraceAdvisor, memoryAdvisor, questionAnswerAdvisor)
+                .advisors(promptSafetyAdvisor, aiLoggingAdvisor, aiTraceAdvisor, memoryAdvisor, questionAnswerAdvisor)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
                 .options(ChatOptions.builder()
                         .temperature(0.2)
@@ -164,6 +176,7 @@ public class AiChatService {
 
     /** 单轮流式问答：挂流式日志 Advisor */
     public Flux<String> streamChat(String question) {
+        promptSecurityGuard.assertSafeUserInput(question);
         long start = System.currentTimeMillis();
         return buildPrompt(question)
                 .advisors(aiStreamLoggingAdvisor)
@@ -171,12 +184,13 @@ public class AiChatService {
                 .chatResponse()
                 .timeout(properties.getStreamTimeout())
                 .doOnNext(resp -> recordUsageIfPresent("stream", resp, System.currentTimeMillis() - start))
-                .map(resp -> resp.getResult().getOutput().getText())
-                .filter(text -> text != null && !text.isEmpty());
+                .map(this::extractChunkText)
+                .filter(text -> !text.isEmpty());
     }
 
     /** 多轮流式问答：挂流式日志 Advisor + 记忆 Advisor */
     public StreamSession streamInSession(String conversationId, String question) {
+        promptSecurityGuard.assertSafeUserInput(question);
         String cid = normalizeConversationId(conversationId);
         long start = System.currentTimeMillis();
         Flux<String> flux = buildPrompt(question)
@@ -187,9 +201,18 @@ public class AiChatService {
                 .chatResponse()
                 .timeout(properties.getStreamTimeout())
                 .doOnNext(resp -> recordUsageIfPresent("session-stream", resp, System.currentTimeMillis() - start))
-                .map(resp -> resp.getResult().getOutput().getText())
-                .filter(text -> text != null && !text.isEmpty());
+                .map(this::extractChunkText)
+                .filter(text -> !text.isEmpty());
         return new StreamSession(cid, flux);
+    }
+
+    /** 提取流式 chunk 文本：result/output/text 任一为空时返回 ""，避免 Reactor map 返回 null */
+    private String extractChunkText(ChatResponse response) {
+        if (response == null || response.getResult() == null || response.getResult().getOutput() == null) {
+            return "";
+        }
+        String text = response.getResult().getOutput().getText();
+        return text == null ? "" : text;
     }
 
     /** 流式会话封装 */
@@ -255,7 +278,7 @@ public class AiChatService {
                         不要编造工具没有返回的数据；回答简洁，使用中文。
                         """)
                 .user(question)
-                .advisors(aiLoggingAdvisor, aiTraceAdvisor)
+                .advisors(promptSafetyAdvisor, aiLoggingAdvisor, aiTraceAdvisor)
                 .tools(assistantTools)
                 .options(ChatOptions.builder()
                         .temperature(0.2)
@@ -303,6 +326,7 @@ public class AiChatService {
                 return action.get();
             } catch (RuntimeException e) {
                 if (attempt >= maxAttempts || !isRetryable(e)) {
+                    metricsTracker.recordAiError(scene);
                     log.warn("[AI_RETRY] scene={} 停止重试 attempt={}/{} error={}",
                             scene, attempt, maxAttempts, e.getMessage());
                     throw e;
@@ -327,6 +351,7 @@ public class AiChatService {
         if (usage != null) {
             usageTracker.record(scene, usage);
         }
+        metricsTracker.recordAiCall(scene, costMs);
         log.info("[AI_CALL] scene={} cost={}ms", scene, costMs);
     }
 
@@ -339,6 +364,7 @@ public class AiChatService {
         if (total <= 0) return;
 
         usageTracker.record(scene, usage);
+        metricsTracker.recordAiCall(scene, costMs);
         log.info("[AI_CALL] scene={} cost={}ms", scene, costMs);
     }
 
