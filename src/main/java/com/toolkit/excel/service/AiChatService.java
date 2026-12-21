@@ -2,6 +2,8 @@ package com.toolkit.excel.service;
 
 import com.toolkit.excel.config.AiChatProperties;
 import com.toolkit.excel.config.AiLoggingAdvisor;
+import com.toolkit.excel.config.AiStreamLoggingAdvisor;
+import com.toolkit.excel.config.AiTraceAdvisor;
 import com.toolkit.excel.entity.ChatMessage;
 import com.toolkit.excel.entity.ChatSessionResponse;
 import com.toolkit.excel.entity.PersonInfo;
@@ -9,6 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.messages.MessageType;
 import org.springframework.ai.chat.metadata.Usage;
@@ -36,19 +39,24 @@ public class AiChatService {
 
     private final ChatClient chatClient;
     private final ChatMemory chatMemory;
-    /** 会话记忆 advisor 仅由多轮接口显式挂载，不注册为 Bean，避免污染单轮问答 */
     private final MessageChatMemoryAdvisor memoryAdvisor;
-    private final AiChatProperties properties;   // 新增
+    private final AiChatProperties properties;
     private final TokenUsageTracker usageTracker;
     private final AssistantTools assistantTools;
     private final AiLoggingAdvisor aiLoggingAdvisor;
+    private final AiTraceAdvisor aiTraceAdvisor;
+    private final AiStreamLoggingAdvisor aiStreamLoggingAdvisor;
+    private final QuestionAnswerAdvisor questionAnswerAdvisor;
 
     public AiChatService(ChatClient chatClient,
                          ChatMemory chatMemory,
                          AiChatProperties properties,
                          TokenUsageTracker usageTracker,
                          AssistantTools assistantTools,
-                         AiLoggingAdvisor aiLoggingAdvisor) {
+                         AiLoggingAdvisor aiLoggingAdvisor,
+                         AiTraceAdvisor aiTraceAdvisor,
+                         AiStreamLoggingAdvisor aiStreamLoggingAdvisor,
+                         QuestionAnswerAdvisor questionAnswerAdvisor) {
         this.chatClient = chatClient;
         this.chatMemory = chatMemory;
         this.memoryAdvisor = MessageChatMemoryAdvisor.builder(chatMemory).build();
@@ -56,11 +64,13 @@ public class AiChatService {
         this.usageTracker = usageTracker;
         this.assistantTools = assistantTools;
         this.aiLoggingAdvisor = aiLoggingAdvisor;
+        this.aiTraceAdvisor = aiTraceAdvisor;
+        this.aiStreamLoggingAdvisor = aiStreamLoggingAdvisor;
+        this.questionAnswerAdvisor = questionAnswerAdvisor;
     }
 
     /**
      * 统一构建 Prompt：system 角色模板 + user 模板 + 温度
-     * {role}/{style}/{question} 由 Spring AI 的 StringTemplate 渲染。
      */
     private ChatClient.ChatClientRequestSpec buildPrompt(String question) {
         return chatClient.prompt()
@@ -74,12 +84,7 @@ public class AiChatService {
                         .build());
     }
 
-    /**
-     * 单轮问答：不挂载会话记忆 advisor，不使用也不产生 conversationId。
-     *
-     * @param question 用户问题
-     * @return AI 回答
-     */
+    /** 单轮问答 */
     public String chat(String question) {
         long start = System.currentTimeMillis();
         ChatResponse response = executeWithRetry("chat",
@@ -88,10 +93,7 @@ public class AiChatService {
         return response.getResult().getOutput().getText();
     }
 
-    /**
-     * 多轮问答：conversationId 为空时新建会话；非空时携带历史上下文。
-     * 通过 advisors(memoryAdvisor) 挂载会话记忆，并传入 ChatMemory.CONVERSATION_ID 指定会话。
-     */
+    /** 多轮问答（手工挂载记忆 Advisor） */
     public ChatSessionResponse chatInSession(String conversationId, String question) {
         String cid = normalizeConversationId(conversationId);
         long start = System.currentTimeMillis();
@@ -107,8 +109,31 @@ public class AiChatService {
     }
 
     /**
-     * 查询会话历史（仅返回用户和助手消息）
+     * Advisor 组合练习：日志 + 顺序追踪 + 会话记忆 + RAG 检索增强
      */
+    public ChatSessionResponse chatWithAdvisors(String conversationId, String question) {
+        String cid = normalizeConversationId(conversationId);
+        long start = System.currentTimeMillis();
+
+        ChatResponse response = executeWithRetry("advisors", () -> chatClient.prompt()
+                .system("""
+                        你是知识库问答助手，回答简洁，使用中文，不要编造资料外内容。
+                        """)
+                .user(question)
+                .advisors(aiLoggingAdvisor, aiTraceAdvisor, memoryAdvisor, questionAnswerAdvisor)
+                .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
+                .options(ChatOptions.builder()
+                        .temperature(0.2)
+                        .build())
+                .call()
+                .chatResponse());
+
+        recordUsage("advisors", response, System.currentTimeMillis() - start);
+        String answer = response.getResult().getOutput().getText();
+        return new ChatSessionResponse(cid, question, answer);
+    }
+
+    /** 查询会话历史 */
     public List<ChatMessage> history(String conversationId) {
         String cid = validateConversationId(conversationId);
         return chatMemory.get(cid).stream()
@@ -118,16 +143,11 @@ public class AiChatService {
                 .toList();
     }
 
-    /**
-     * 清空会话记忆
-     */
+    /** 清空会话记忆 */
     public void clear(String conversationId) {
         chatMemory.clear(validateConversationId(conversationId));
     }
 
-    /**
-     * conversationId 为空时生成新会话 ID，否则校验格式。
-     */
     private String normalizeConversationId(String conversationId) {
         if (conversationId == null || conversationId.isBlank()) {
             return UUID.randomUUID().toString().replace("-", "");
@@ -135,9 +155,6 @@ public class AiChatService {
         return validateConversationId(conversationId);
     }
 
-    /**
-     * 校验 conversationId 非空且符合格式要求。
-     */
     private String validateConversationId(String conversationId) {
         if (conversationId == null || !CONVERSATION_ID_PATTERN.matcher(conversationId).matches()) {
             throw new IllegalArgumentException("conversationId 只能包含字母、数字、下划线和连字符，长度 1-64");
@@ -145,27 +162,25 @@ public class AiChatService {
         return conversationId;
     }
 
-    /**
-     * 单轮流式问答：返回文本增量流，不挂记忆 advisor
-     */
+    /** 单轮流式问答：挂流式日志 Advisor */
     public Flux<String> streamChat(String question) {
         long start = System.currentTimeMillis();
         return buildPrompt(question)
+                .advisors(aiStreamLoggingAdvisor)
                 .stream()
                 .chatResponse()
-                .timeout(properties.getStreamTimeout())   // 超过时间无数据就超时
+                .timeout(properties.getStreamTimeout())
                 .doOnNext(resp -> recordUsageIfPresent("stream", resp, System.currentTimeMillis() - start))
                 .map(resp -> resp.getResult().getOutput().getText())
                 .filter(text -> text != null && !text.isEmpty());
     }
 
-    /**
-     * 多轮流式问答：返回会话 ID + 文本增量流；未传 conversationId 时生成新会话
-     */
+    /** 多轮流式问答：挂流式日志 Advisor + 记忆 Advisor */
     public StreamSession streamInSession(String conversationId, String question) {
         String cid = normalizeConversationId(conversationId);
         long start = System.currentTimeMillis();
         Flux<String> flux = buildPrompt(question)
+                .advisors(aiStreamLoggingAdvisor)
                 .advisors(memoryAdvisor)
                 .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, cid))
                 .stream()
@@ -177,56 +192,47 @@ public class AiChatService {
         return new StreamSession(cid, flux);
     }
 
-    /** 流式会话封装：会话 ID 与增量文本流 */
+    /** 流式会话封装 */
     public record StreamSession(String conversationId, Flux<String> deltaFlux) {
     }
 
-    /**
-     * 结构化输出方式 1：ChatClient.entity(Class)
-     * Spring AI 会自动附加格式指令并反序列化。
-     */
+    /** 结构化输出方式 1 */
     public PersonInfo extractPerson(String question) {
         return chatClient.prompt()
                 .system("""
-                    你是信息抽取助手，只根据用户提供的文本抽取信息。
-                    规则：
-                    1. 只返回符合要求的 JSON；
-                    2. 无法判断的字段返回 null，不要编造；
-                    3. 年龄必须是数字，爱好是字符串数组。
-                    """)
+                        你是信息抽取助手，只根据用户提供的文本抽取信息。
+                        规则：
+                        1. 只返回符合要求的 JSON；
+                        2. 无法判断的字段返回 null，不要编造；
+                        3. 年龄必须是数字，爱好是字符串数组。
+                        """)
                 .user(question)
                 .call()
                 .entity(PersonInfo.class);
     }
 
-    /**
-     * 结构化输出方式 2：抽取数组
-     * 用 ParameterizedTypeReference 保留泛型信息，避免 List<PersonInfo> 被擦除。
-     */
+    /** 结构化输出方式 2 */
     public List<PersonInfo> extractPersons(String question) {
         return chatClient.prompt()
                 .system("""
-                    你是信息抽取助手，请从文本中抽取所有人物信息，返回 JSON 数组。
-                    无法判断的字段返回 null，不要编造。
-                    """)
+                        你是信息抽取助手，请从文本中抽取所有人物信息，返回 JSON 数组。
+                        无法判断的字段返回 null，不要编造。
+                        """)
                 .user(question)
                 .call()
                 .entity(new ParameterizedTypeReference<List<PersonInfo>>() {});
     }
 
-    /**
-     * 结构化输出方式 3：手动使用 BeanOutputConverter（理解原理用）
-     * getFormat() 返回 JSON Schema + 格式说明，拼进 prompt 后自己调用 convert 解析。
-     */
+    /** 结构化输出方式 3 */
     public PersonInfo extractPersonWithConverter(String question) {
         BeanOutputConverter<PersonInfo> converter = new BeanOutputConverter<>(PersonInfo.class);
 
         String raw = chatClient.prompt()
                 .system(s -> s.text("""
-                    你是信息抽取助手。只输出 JSON，不要 Markdown 代码块，不要解释。
-                    请严格按以下格式说明输出：
-                    {format}
-                    """).param("format", converter.getFormat()))
+                        你是信息抽取助手。只输出 JSON，不要 Markdown 代码块，不要解释。
+                        请严格按以下格式说明输出：
+                        {format}
+                        """).param("format", converter.getFormat()))
                 .user(question)
                 .call()
                 .content();
@@ -234,15 +240,35 @@ public class AiChatService {
         try {
             return converter.convert(raw);
         } catch (Exception e) {
-            // 模型没有按格式返回时的友好兜底
             throw new IllegalArgumentException("模型返回内容无法解析为结构化数据，请重试");
         }
     }
 
-    /**
-     * 判断异常是否值得重试：网络异常、超时、429、5xx 重试；
-     * 参数错误/4xx（除 429）不重试。
-     */
+    /** 工具调用问答：挂日志 Advisor + 顺序追踪 Advisor */
+    public String chatWithTools(String question) {
+        long start = System.currentTimeMillis();
+
+        ChatResponse response = executeWithRetry("tools", () -> chatClient.prompt()
+                .system("""
+                        你是一个可以调用工具的助手。
+                        根据用户问题，必要时调用可用工具获取信息，再基于工具结果回答。
+                        不要编造工具没有返回的数据；回答简洁，使用中文。
+                        """)
+                .user(question)
+                .advisors(aiLoggingAdvisor, aiTraceAdvisor)
+                .tools(assistantTools)
+                .options(ChatOptions.builder()
+                        .temperature(0.2)
+                        .build())
+                .call()
+                .chatResponse());
+
+        recordUsage("tools", response, System.currentTimeMillis() - start);
+        return response.getResult().getOutput().getText();
+    }
+
+    // ==================== 重试 & Token 统计 ====================
+
     private boolean isRetryable(Throwable error) {
         Throwable current = error;
         while (current != null) {
@@ -267,9 +293,6 @@ public class AiChatService {
         return false;
     }
 
-    /**
-     * 阻塞调用带重试：指数退避
-     */
     private <T> T executeWithRetry(String scene, Supplier<T> action) {
         AiChatProperties.Retry cfg = properties.getRetry();
         int maxAttempts = Math.max(1, cfg.getMaxAttempts());
@@ -307,8 +330,6 @@ public class AiChatService {
         log.info("[AI_CALL] scene={} cost={}ms", scene, costMs);
     }
 
-    /** 流式场景：只有在有 usage 的 chunk 才记录，避免每个 chunk 重复计数 */
-    /** 流式场景：只有在有 usage 的 chunk 才记录，避免每个 chunk 重复计数 */
     private void recordUsageIfPresent(String scene, ChatResponse response, long costMs) {
         if (response == null || response.getMetadata() == null) return;
         Usage usage = response.getMetadata().getUsage();
@@ -321,36 +342,7 @@ public class AiChatService {
         log.info("[AI_CALL] scene={} cost={}ms", scene, costMs);
     }
 
-    /** 兼容 Usage 各版本返回 Integer/Long/基本数值类型 */
     private long toLong(Object value) {
         return value instanceof Number n ? n.longValue() : 0L;
-    }
-
-
-    /**
-     * 带工具调用的问答：
-     * 模型自己决定是否调用工具、调用哪个、传什么参数；
-     * Spring AI 负责执行 @Tool 方法，把结果回填给模型，模型再生成最终回答。
-     */
-    public String chatWithTools(String question) {
-        long start = System.currentTimeMillis();
-
-        ChatResponse response = executeWithRetry("tools", () -> chatClient.prompt()
-                .system("""
-                    你是一个可以调用工具的助手。
-                    根据用户问题，必要时调用可用工具获取信息，再基于工具结果回答。
-                    不要编造工具没有返回的数据；回答简洁，使用中文。
-                    """)
-                .user(question)
-                .advisors(aiLoggingAdvisor)   // ← 挂上日志 Advisor
-                .tools(assistantTools)
-                .options(ChatOptions.builder()
-                        .temperature(0.2)
-                        .build())
-                .call()
-                .chatResponse());
-
-        recordUsage("tools", response, System.currentTimeMillis() - start);
-        return response.getResult().getOutput().getText();
     }
 }
