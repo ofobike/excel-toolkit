@@ -26,3 +26,5 @@ spring:
     enabled: true                          # 启动时自动执行数据库版本迁移
     baseline-on-migrate: true              # 兼容已有老库，自动打基线标记
     locations: classpath:db/migration      # SQL 迁移脚本目录
+  main:
+    allow-bean-definition-overriding: true

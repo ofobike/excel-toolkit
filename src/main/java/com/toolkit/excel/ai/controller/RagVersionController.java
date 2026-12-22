@@ -37,7 +37,7 @@ import java.util.stream.Collectors;
  * 版本化 RAG 接口：按 version 做 metadata 隔离的入库、上传、问答与文档管理。
  * <p>
  * 与旧 {@link RagController}（/api/rag）完全独立：
- * - 版本化注册表使用独立前缀 rag:vdoc:{sha256(title::version)}，不影响旧注册表 rag:doc:*；
+ * - 版本化文档元数据以 PostgreSQL 为事实源，业务版本号存 kb_document_version.doc_version_tag；
  * - 版本化 chunk 写入 title / section / version 三个 metadata 字段，问答时通过
  *   filterExpression 限定版本，避免不同版本文档互相串味；
  * - 本 controller 自带文件解析逻辑，未改动旧 RagController。
@@ -132,7 +132,7 @@ public class RagVersionController {
     }
 
     /**
-     * 版本化文档列表：只扫描 rag:vdoc:* 注册表；version 可选，传入时只返回该版本。
+     * 版本化文档列表：从 PostgreSQL 事实源（doc_version_tag 非空且 READY）读取；version 可选，传入时只返回该版本。
      */
     @GetMapping("/documents")
     public ApiResponse<List<RagVersionDocumentInfo>> documents(
@@ -141,7 +141,7 @@ public class RagVersionController {
     }
 
     /**
-     * 删除指定 title + version 的文档：删除 Milvus 向量 + 删除对应 Redis 注册表。
+     * 删除指定 title + version 的文档：在 PostgreSQL 软删对应版本，并删除对应的 Milvus 向量。
      */
     @DeleteMapping("/documents")
     public ApiResponse<Void> deleteDocument(

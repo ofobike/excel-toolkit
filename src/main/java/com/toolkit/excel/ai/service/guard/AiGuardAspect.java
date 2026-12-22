@@ -88,6 +88,10 @@ public class AiGuardAspect {
                 if (ragRequest.topK() != null) {
                     params.put("topK", ragRequest.topK());
                 }
+                // 多轮 RAG：不同 conversationId 的相同问题不能共用缓存，缓存 key 纳入 conversationId
+                if (StringUtils.hasText(ragRequest.conversationId())) {
+                    params.put("conversationId", ragRequest.conversationId().trim());
+                }
             }
         }
 

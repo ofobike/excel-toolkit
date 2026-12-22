@@ -5,7 +5,11 @@ import com.toolkit.excel.repository.RagMetadataRepository;
 import com.toolkit.excel.ai.security.PromptSecurityGuard;
 import com.toolkit.excel.ai.config.RagProperties;
 import com.toolkit.excel.ai.security.SensitiveDataMasker;
+import com.toolkit.excel.ai.dto.response.IngestionJobInfo;
 import com.toolkit.excel.ai.dto.response.RagDocumentInfo;
+import com.toolkit.excel.ai.dto.response.RagFeedbackInfo;
+import com.toolkit.excel.ai.dto.response.RagJudgeResponse;
+import com.toolkit.excel.ai.dto.response.RagTraceResponse;
 import com.toolkit.excel.ai.dto.response.RagIngestResponse;
 import com.toolkit.excel.ai.dto.response.RagQueryResponse;
 import com.toolkit.excel.ai.dto.response.RagSource;
@@ -15,10 +19,17 @@ import com.toolkit.excel.ai.dto.response.RagVersionQueryResponse;
 import com.toolkit.excel.ai.service.chat.AiMetricsTracker;
 import com.toolkit.excel.ai.service.chat.TokenUsageTracker;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.metadata.Usage;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.ChatOptions;
@@ -26,6 +37,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -42,22 +54,33 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * RAG 闭环（Milvus 版）
- * ingest：幂等判断 → Markdown 大段切分（# / ##）+ 去目录 → Token 切片 → 稳定 chunkId → 删旧写新 → Redis 注册表
- * query ：Milvus 检索 → 排序去重 → 滑动窗口 snippet → 拼上下文 → 带重试调用模型 → Token/耗时日志
+ * RAG 闭环（PostgreSQL 事实源 + Milvus 向量 + Redisson 分布式锁）
+ * ingest：PostgreSQL 幂等判断 → Markdown 大段切分（# / ##）+ 去目录 → Token 切片 → 稳定 chunkId
+ *         → 先写新版本切片/向量 → 原子激活新版本 → 清理旧版本向量（元数据落 PostgreSQL）
+ * query ：查询改写（可选多轮历史）→ Milvus 向量粗筛 + PostgreSQL 关键词粗筛 → 排序去重
+ *         → Rerank 精排 → 滑动窗口 snippet → 拼上下文 → 带重试调用模型 → Token/耗时日志 → 写入多轮会话记忆
  */
 @Service
 public class RagService {
 
     private static final Logger log = LoggerFactory.getLogger(RagService.class);
 
-    /** Redis 文档注册表 key 前缀：rag:doc:{titleHash} */
+    /** conversationId 合法格式：与 AiChatService 一致，1-64 位字母、数字、下划线或连字符 */
+    private static final Pattern CONVERSATION_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+
+    /** 多轮问答兜底回答（无召回时也写入会话记忆，保证下一轮仍可指代消歧） */
+    private static final String NO_RESULT_ANSWER = "知识库中没有找到相关内容，请先上传文档或换个问法。";
+
+    /** Redis 文档注册表 key 前缀（历史兼容，当前事实源为 PostgreSQL） */
     private static final String REGISTRY_KEY_PREFIX = "rag:doc:";
 
     /** 问题中的常见停用词，不参与 snippet 匹配 */
@@ -78,6 +101,9 @@ public class RagService {
     private final PromptSecurityGuard promptSecurityGuard;
     private final RerankService rerankService;
     private final RagMetadataRepository ragMetadataRepository;
+    private final RedissonClient redissonClient;
+    private final Executor ragIngestExecutor;
+    private final ChatMemory chatMemory;
     public RagService(VectorStore vectorStore,
                       ChatClient chatClient,
                       RagProperties properties,
@@ -88,7 +114,10 @@ public class RagService {
                       AiMetricsTracker metricsTracker,
                       PromptSecurityGuard promptSecurityGuard,
                       RerankService rerankService,
-                      RagMetadataRepository ragMetadataRepository
+                      RagMetadataRepository ragMetadataRepository,
+                      RedissonClient redissonClient,
+                      @Qualifier("ragIngestExecutor") Executor ragIngestExecutor,
+                      ChatMemory chatMemory
                       ) {
         this.vectorStore = vectorStore;
         this.chatClient = chatClient;
@@ -101,6 +130,9 @@ public class RagService {
         this.promptSecurityGuard = promptSecurityGuard;
         this.rerankService = rerankService;
         this.ragMetadataRepository = ragMetadataRepository;
+        this.redissonClient = redissonClient;
+        this.ragIngestExecutor = ragIngestExecutor;
+        this.chatMemory = chatMemory;
     }
 
     /** 文档注册表记录：某个 title 当前对应的内容哈希和所有 chunk ID */
@@ -112,15 +144,97 @@ public class RagService {
     }
 
     /**
-     * 幂等入库（PostgreSQL 事实源 + Milvus 向量）：
+     * 异步入库：立即返回任务（首次创建或复用已有 PENDING 任务），后台线程池异步执行切片与向量化。
+     * 幂等规则（tenant/kb/title/content 计算 idempotencyKey）：
+     * - 已存在 PENDING/PROCESSING/READY 任务 → 直接复用返回，不重复提交后台任务；
+     * - 已存在 FAILED 任务 → 重置为 PENDING 后重新入队重试；
+     * - 不存在 → 创建 PENDING 任务并入队。
+     */
+    public IngestionJobInfo ingestAsync(String title, String content) {
+        String tenantId = "default";
+        String kbId = "default";
+        String safeTitle = StringUtils.hasText(title) ? title.trim() : "未命名文档";
+        String contentHash = sha256(content);
+        String idempotencyKey = sha256(tenantId + ":" + kbId + ":" + safeTitle + ":" + contentHash);
+
+        RagMetadataRepository.AsyncJobClaim claim =
+                ragMetadataRepository.createOrClaimAsyncJob(tenantId, kbId, idempotencyKey);
+        IngestionJobInfo job = claim.job();
+        if (!claim.shouldSubmit()) {
+            return job;
+        }
+
+        CompletableFuture.runAsync(() -> {
+            try {
+                ragMetadataRepository.updateJobStatus(job.id(), null, null, "PROCESSING", 0, null);
+                ingest(safeTitle, content, job.id());
+                log.info("[RAG_ASYNC_JOB] 异步入库完成 jobId={} title={}", job.id(), safeTitle);
+            } catch (Exception e) {
+                IngestionJobInfo current = ragMetadataRepository.findJobById(job.id()).orElse(null);
+                if (current == null || !"FAILED".equalsIgnoreCase(current.status())) {
+                    ragMetadataRepository.updateJobStatus(job.id(), null, null, "FAILED", 1, e.getMessage());
+                }
+                log.error("[RAG_ASYNC_JOB] 异步入库失败 jobId={} title={} error={}",
+                        job.id(), safeTitle, e.getMessage(), e);
+            }
+        }, ragIngestExecutor);
+
+        return job;
+    }
+
+    public IngestionJobInfo getJob(Long jobId) {
+        return ragMetadataRepository.findJobById(jobId)
+                .orElseThrow(() -> new IllegalArgumentException("入库任务不存在: " + jobId));
+    }
+
+    public List<IngestionJobInfo> listJobs(int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 100));
+        return ragMetadataRepository.listJobs(safeLimit);
+    }
+
+    /**
+     * 幂等入库（PostgreSQL 事实源 + Milvus 向量 + Redisson 分布式锁）：
      * 1. 标题相同且内容哈希相同 → 跳过
      * 2. 标题相同但内容变了 → 先写新版本向量与元数据 → 原子切换版本 → 再删旧版本向量
      * 3. 新文档 → 写入
      */
-    public synchronized RagIngestResponse ingest(String title, String content) {
+    public RagIngestResponse ingest(String title, String content) {
+        return ingest(title, content, null);
+    }
+
+    /**
+     * 入库内部实现；asyncJobId 非空时表示由异步入库任务触发，任务状态通过 updateJobStatus 维护（不重复插入任务记录）
+     */
+    private RagIngestResponse ingest(String title, String content, Long asyncJobId) {
         String tenantId = "default";
         String kbId = "default";
         String safeTitle = StringUtils.hasText(title) ? title.trim() : "未命名文档";
+        String lockKey = "rag:lock:ingest:" + tenantId + ":" + kbId + ":" + safeTitle;
+        RLock lock = redissonClient.getLock(lockKey);
+
+        boolean locked = false;
+        try {
+            // leaseTime = -1 启用 Redisson Watchdog 看门狗自动续期，防止大文档切片/向量化耗时过长导致锁提前过期
+            locked = lock.tryLock(10, -1, TimeUnit.SECONDS);
+            if (!locked) {
+                log.warn("[RAG_LOCK] 获取分布式锁超时，文档正在入库中 lockKey={}", lockKey);
+                throw new IllegalStateException("文档正在入库中，请稍后重试: " + safeTitle);
+            }
+            log.info("[RAG_LOCK] 成功获取分布式锁 lockKey={}", lockKey);
+            return doIngest(tenantId, kbId, safeTitle, content, asyncJobId);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("[RAG_LOCK] 获取分布式锁被中断 lockKey={}", lockKey, e);
+            throw new IllegalStateException("文档入库被中断: " + safeTitle, e);
+        } finally {
+            if (locked && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+                log.info("[RAG_LOCK] 释放分布式锁 lockKey={}", lockKey);
+            }
+        }
+    }
+
+    private RagIngestResponse doIngest(String tenantId, String kbId, String safeTitle, String content, Long asyncJobId) {
         String contentHash = sha256(content);
         String idempotencyKey = sha256(tenantId + ":" + kbId + ":" + safeTitle + ":" + contentHash);
 
@@ -128,6 +242,10 @@ public class RagService {
         var existingOpt = ragMetadataRepository.findActiveVersion(tenantId, kbId, safeTitle);
         if (existingOpt.isPresent() && contentHash.equals(existingOpt.get().contentHash())) {
             int count = existingOpt.get().chunkIds() == null ? 0 : existingOpt.get().chunkIds().size();
+            if (asyncJobId != null) {
+                ragMetadataRepository.updateJobStatus(asyncJobId,
+                        existingOpt.get().documentId(), existingOpt.get().versionId(), "READY", 0, null);
+            }
             log.info("[RAG_INGEST] title={} 内容未变化（PostgreSQL 命中），跳过入库 chunks={}", safeTitle, count);
             return new RagIngestResponse(safeTitle, count, true);
         }
@@ -136,6 +254,13 @@ public class RagService {
         var duplicateOpt = ragMetadataRepository.findActiveByContentHash(tenantId, kbId, contentHash);
         if (duplicateOpt.isPresent()) {
             RagDocumentInfo dup = duplicateOpt.get();
+            if (asyncJobId != null) {
+                var dupActive = ragMetadataRepository.findActiveVersion(tenantId, kbId, dup.title());
+                ragMetadataRepository.updateJobStatus(asyncJobId,
+                        dupActive.map(RagMetadataRepository.ActiveVersion::documentId).orElse(null),
+                        dupActive.map(RagMetadataRepository.ActiveVersion::versionId).orElse(null),
+                        "READY", 0, null);
+            }
             log.info("[RAG_INGEST] 发现相同内容文档，跳过重复入库 newTitle={} existingTitle={} hash={}",
                     safeTitle, dup.title(), contentHash);
             return new RagIngestResponse(dup.title(), dup.chunks(), true);
@@ -158,10 +283,14 @@ public class RagService {
         log.info("[RAG_CHUNK] title={} chunks={} avgChars={} minChars={} maxChars={}",
                 safeTitle, docsWithIds.size(), avgChars, minChars, maxChars);
 
-        // 3. 在 PostgreSQL 创建文档、新版本与 PENDING 任务
+        // 3. 在 PostgreSQL 创建文档、新版本与任务记录（异步入库复用已有任务行，仅更新状态与关联字段）
         Long documentId = ragMetadataRepository.getOrCreateDocument(tenantId, kbId, safeTitle);
         Long versionId = ragMetadataRepository.createVersion(documentId, contentHash, docsWithIds.size());
-        ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "PENDING", null);
+        if (asyncJobId != null) {
+            ragMetadataRepository.updateJobStatus(asyncJobId, documentId, versionId, "PROCESSING", 0, null);
+        } else {
+            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "PENDING", null);
+        }
 
         try {
             // 4. 先保存切片元数据并分批写入新版本向量（先写新，不覆盖旧）
@@ -176,7 +305,11 @@ public class RagService {
 
             // 5. 原子激活新版本，并标记任务 READY
             ragMetadataRepository.activateVersion(documentId, versionId);
-            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "READY", null);
+            if (asyncJobId != null) {
+                ragMetadataRepository.updateJobStatus(asyncJobId, documentId, versionId, "READY", 0, null);
+            } else {
+                ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "READY", null);
+            }
 
             // 6. 新版本激活成功后，再清理旧版本向量（防止中途失败丢数据）
             if (existingOpt.isPresent() && existingOpt.get().chunkIds() != null && !existingOpt.get().chunkIds().isEmpty()) {
@@ -189,25 +322,62 @@ public class RagService {
                     safeTitle, documentId, versionId, docsWithIds.size());
             return new RagIngestResponse(safeTitle, docsWithIds.size(), false);
         } catch (Exception e) {
-            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "FAILED", e.getMessage());
+            if (asyncJobId != null) {
+                ragMetadataRepository.updateJobStatus(asyncJobId, documentId, versionId, "FAILED", 1, e.getMessage());
+            } else {
+                ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "FAILED", e.getMessage());
+            }
             log.error("[RAG_INGEST] 入库失败 title={} versionId={} error={}", safeTitle, versionId, e.getMessage(), e);
             throw e;
         }
     }
 
     /**
-     * 检索问答：查询改写 → Milvus 粗筛 → Rerank 精排 → 用原问题生成回答
+     * 检索问答：查询改写 → 混合粗筛（Milvus 向量 + PostgreSQL 关键词）→ Rerank 精排 → 用原问题生成回答
      */
     public RagQueryResponse query(String question, Integer topK) {
+        return query(question, topK, null);
+    }
+
+    /**
+     * 检索问答（支持可选 conversationId 多轮指代消歧）。
+     * conversationId 非空时：读取会话历史参与查询改写，并在生成本轮回答（含兜底回答）后
+     * 把本轮 user 问题与 assistant 回答写回同一个 chatMemory。
+     */
+    public RagQueryResponse query(String question, Integer topK, String conversationId) {
+        QueryOutcome outcome = retrieveAndGenerate(question, topK, conversationId);
+        return new RagQueryResponse(question, outcome.answer(), outcome.sources());
+    }
+
+    /** 单次检索 + 精排 + 生成的结果快照，供 query 与 queryWithTrace 共用，避免 Trace 重复检索/重复调用模型 */
+    private record QueryOutcome(
+            String retrievalQuery,
+            int vectorHits,
+            int keywordHits,
+            List<RagTraceResponse.TraceCandidate> beforeRerank,
+            List<RerankService.RankedDoc> finalRanked,
+            List<RagSource> sources,
+            String answer,
+            long searchCostMs
+    ) {
+    }
+
+    /**
+     * 检索 + 精排 + 生成内部实现（query 与 queryWithTrace 共用同一份结果）
+     */
+    private QueryOutcome retrieveAndGenerate(String question, Integer topK, String conversationId) {
         promptSecurityGuard.assertSafeUserInput(question);
+        String cid = normalizeConversationId(conversationId);
         String safeQuestion = SensitiveDataMasker.maskAndTruncate(question, 100);
         long queryStart = System.currentTimeMillis();
         int k = (topK != null && topK > 0) ? Math.min(topK, 20) : properties.getTopK();
 
-        // 查询改写：检索使用改写后的查询，生成仍使用原始 question
-        String retrievalQuery = rewriteQuery(question);
+        // 若传入 conversationId，则取出最近几轮对话历史用于查询改写（指代消歧）
+        List<Message> history = loadConversationHistory(cid);
+        String retrievalQuery = rewriteQuery(question, history);
 
-        // 第一道闸：粗筛候选数（rerank 时多召回，否则就用 k）
+        // 第一道闸（混合检索）：
+        // 1) Milvus 向量检索（按语义找）
         int candidateK = properties.isRerankEnabled()
                 ? Math.min(50, Math.max(properties.getCandidateTopK(), k))
                 : k;
@@ -219,26 +389,44 @@ public class RagService {
                         .similarityThreshold(properties.getSimilarityThreshold())
                         .build());
 
+        // 2) PostgreSQL kb_chunk 关键词检索（按字面精确找）
+        List<String> terms = extractTerms(retrievalQuery);
+        List<Document> keywordDocs = ragMetadataRepository.searchByKeywords("default", "default", terms, candidateK);
+
+        // 合并两路召回结果
+        List<Document> mergedRaw = new ArrayList<>();
+        if (documents != null) {
+            mergedRaw.addAll(documents);
+        }
+        if (keywordDocs != null) {
+            mergedRaw.addAll(keywordDocs);
+        }
+
         long searchCost = System.currentTimeMillis() - queryStart;
-        int retrieved = documents == null ? 0 : documents.size();
+        int retrieved = mergedRaw.size();
+        int vectorHits = documents == null ? 0 : documents.size();
+        int keywordHits = keywordDocs == null ? 0 : keywordDocs.size();
 
-        log.info("[RAG_QUERY] 粗筛 threshold={} candidateK={} retrieved={} searchCost={}ms",
-                properties.getSimilarityThreshold(), candidateK, retrieved, searchCost);
+        log.info("[RAG_QUERY] 混合粗筛 threshold={} vectorHits={} keywordHits={} total={} searchCost={}ms",
+                properties.getSimilarityThreshold(),
+                vectorHits,
+                keywordHits,
+                retrieved, searchCost);
 
-        if (documents == null || documents.isEmpty()) {
+        if (mergedRaw.isEmpty()) {
             metricsTracker.recordRagQuery(false, searchCost, 0);
             log.info("[RAG_QUERY] question={} retrievalQuery={} hits=0 searchCost={}ms 走兜底",
                     safeQuestion,
                     SensitiveDataMasker.maskAndTruncate(retrievalQuery, 120),
                     searchCost);
-            return new RagQueryResponse(
-                    question,
-                    "知识库中没有找到相关内容，请先上传文档或换个问法。",
-                    List.of());
+            // 兜底回答同样写入会话记忆，保证下一轮追问仍有上下文可做指代消歧
+            saveConversationTurn(cid, question, NO_RESULT_ANSWER);
+            return new QueryOutcome(retrievalQuery, vectorHits, keywordHits,
+                    List.of(), List.of(), List.of(), NO_RESULT_ANSWER, searchCost);
         }
 
         // 排序 + 按 chunkId 去重
-        List<Document> rankedDocs = documents.stream()
+        List<Document> rankedDocs = mergedRaw.stream()
                 .filter(doc -> doc != null && StringUtils.hasText(doc.getText()))
                 .sorted(Comparator.comparing(
                         (Document doc) -> scoreOf(doc),
@@ -251,6 +439,13 @@ public class RagService {
             distinctDocs.putIfAbsent(key, doc);
         }
         List<Document> candidates = new ArrayList<>(distinctDocs.values());
+
+        List<RagTraceResponse.TraceCandidate> beforeRerank = candidates.stream()
+                .map(doc -> new RagTraceResponse.TraceCandidate(
+                        doc.getId(),
+                        String.valueOf(doc.getMetadata().getOrDefault("title", "未命名文档")),
+                        Math.round(scoreOf(doc) * 10000.0) / 10000.0))
+                .toList();
 
         log.info("[RAG_QUERY] 去重后候选 candidates={} rerankEnabled={}",
                 candidates.size(), properties.isRerankEnabled());
@@ -334,7 +529,10 @@ public class RagService {
                 candidates.size(), finalRanked.size(),
                 searchCost, llmCost, answer == null ? 0 : answer.length());
 
-        return new RagQueryResponse(question, answer, sources);
+        // 本轮 user 问题 + assistant 回答写入同一个 chatMemory，供下一轮指代消歧
+        saveConversationTurn(cid, question, answer);
+        return new QueryOutcome(retrievalQuery, vectorHits, keywordHits,
+                beforeRerank, finalRanked, sources, answer, searchCost);
     }
 
     // ==================== Markdown 切片 ====================
@@ -610,7 +808,7 @@ public class RagService {
     }
 
     /**
-     * 按 title 删除文档：删除 Milvus 里的全部 chunk + 删除 Redis 注册表
+     * 按 title 删除文档：从 PostgreSQL 查出 chunkIds → 删除 Milvus 向量 → 软删 PostgreSQL 文档与版本
      * synchronized 与 ingest 互斥，避免删除和上传并发冲突
      */
     public synchronized void deleteDocument(String title) {
@@ -618,20 +816,12 @@ public class RagService {
             throw new IllegalArgumentException("title 不能为空");
         }
         String safeTitle = title.trim();
-        String registryKey = REGISTRY_KEY_PREFIX + sha256(safeTitle);
-        DocRecord record = readRecord(registryKey);
-
-        if (record == null) {
-            throw new IllegalArgumentException("文档不存在：" + safeTitle);
+        List<String> chunkIds = ragMetadataRepository.softDeleteDocument("default", "default", safeTitle);
+        if (!chunkIds.isEmpty()) {
+            vectorStore.delete(chunkIds);
         }
 
-        int chunkCount = record.chunkIds() == null ? 0 : record.chunkIds().size();
-        if (record.chunkIds() != null && !record.chunkIds().isEmpty()) {
-            vectorStore.delete(record.chunkIds());
-        }
-        redisTemplate.delete(registryKey);
-
-        log.info("[RAG_DELETE] title={} deletedChunks={}", safeTitle, chunkCount);
+        log.info("[RAG_DELETE] source=postgresql title={} deletedChunks={}", safeTitle, chunkIds.size());
     }
 
     private double scoreOf(Document doc) {
@@ -700,8 +890,8 @@ public class RagService {
 
     // ==================== 版本化 RAG（metadata 版本隔离） ====================
     // 说明：以下均为新增常量/记录类/方法，不改动上方任何既有 RAG 方法的行为与签名。
-    // 版本化数据与旧数据完全隔离：
-    //   - Redis 注册表：旧 rag:doc:* vs 新 rag:vdoc:{sha256(title::version)}
+    // 版本化数据与旧数据隔离（事实源为 PostgreSQL，旧 rag:doc:* / rag:vdoc:* 为历史 Redis key）：
+    //   - PostgreSQL：kb_id 固定 default，业务版本号存 kb_document_version.doc_version_tag，避免借用 kb_id
     //   - Milvus 向量：chunk metadata 额外带 version 字段，chunkId 带版本维度，检索时用 filterExpression 限定版本
 
     /** 版本化文档注册表 key 前缀：rag:vdoc:{sha256(title::version)} */
@@ -720,10 +910,10 @@ public class RagService {
     /**
      * 版本化入库：
      * 1. 校验 version 白名单（防注入）与 content
-     * 2. 同 title + version 且内容哈希相同 → 幂等跳过
+     * 2. 同 title + version（PostgreSQL doc_version_tag）且内容哈希相同 → 幂等跳过
      * 3. 切片：metadata 写入 title / section / version，chunkId = sha256(title::version:index)[0..32]
-     * 4. 同版本旧文档存在 → 先删旧向量，再分批 embedding-add 写入新向量
-     * 5. 更新版本化注册表 rag:vdoc:{sha256(title::version)}
+     * 4. 先保存切片元数据并分批写入新版本向量 → 原子激活新版本 → 再清理同版本旧向量
+     * 5. 元数据落 PostgreSQL（kb_document / kb_document_version.doc_version_tag / kb_chunk / ingestion_job）
      * synchronized 与 deleteVersionedDocument 互斥，避免同一实例内上传与删除并发冲突
      */
     public synchronized RagVersionIngestResponse ingestVersioned(String title, String content, String version) {
@@ -738,11 +928,12 @@ public class RagService {
         }
 
         String tenantId = "default";
+        String kbId = "default";
         String contentHash = sha256(content);
-        String idempotencyKey = sha256(tenantId + ":" + safeVersion + ":" + safeTitle + ":" + contentHash);
+        String idempotencyKey = sha256(tenantId + ":" + kbId + ":" + safeVersion + ":" + safeTitle + ":" + contentHash);
 
-        // 1. 查询 PostgreSQL 当前版本，同 title + version 且内容哈希没变 → 幂等跳过
-        var existingOpt = ragMetadataRepository.findActiveVersion(tenantId, safeVersion, safeTitle);
+        // 1. 查询 PostgreSQL 当前版本（使用独立 doc_version_tag，不再借用 kb_id）
+        var existingOpt = ragMetadataRepository.findActiveVersionByTag(tenantId, kbId, safeTitle, safeVersion);
         if (existingOpt.isPresent() && contentHash.equals(existingOpt.get().contentHash())) {
             int count = existingOpt.get().chunkIds() == null ? 0 : existingOpt.get().chunkIds().size();
             log.info("[RAG_VERSION_INGEST] title={} version={} 内容未变化（PostgreSQL 命中），跳过入库 chunks={}",
@@ -750,8 +941,8 @@ public class RagService {
             return new RagVersionIngestResponse(safeTitle, safeVersion, count, true);
         }
 
-        // 1.1 同版本下按内容哈希查重（防止改名重复入库）
-        var dupOpt = ragMetadataRepository.findActiveByContentHash(tenantId, safeVersion, contentHash);
+        // 1.1 同知识库下按内容哈希查重（防止改名重复入库）
+        var dupOpt = ragMetadataRepository.findActiveByContentHash(tenantId, kbId, contentHash);
         if (dupOpt.isPresent()) {
             RagDocumentInfo dup = dupOpt.get();
             log.info("[RAG_VERSION_INGEST] 同版本发现相同内容文档，跳过重复入库 newTitle={} existingTitle={} version={}",
@@ -776,10 +967,10 @@ public class RagService {
         log.info("[RAG_VERSION_CHUNK] title={} version={} chunks={} avgChars={} minChars={} maxChars={}",
                 safeTitle, safeVersion, docsWithIds.size(), avgChars, minChars, maxChars);
 
-        // 3. 在 PostgreSQL 创建文档、新版本与 PENDING 任务
-        Long documentId = ragMetadataRepository.getOrCreateDocument(tenantId, safeVersion, safeTitle);
-        Long versionId = ragMetadataRepository.createVersion(documentId, contentHash, docsWithIds.size());
-        ragMetadataRepository.recordJob(tenantId, safeVersion, documentId, versionId, idempotencyKey, "PENDING", null);
+        // 3. 在 PostgreSQL 创建文档、新版本（带独立 doc_version_tag）与 PENDING 任务
+        Long documentId = ragMetadataRepository.getOrCreateDocument(tenantId, kbId, safeTitle);
+        Long versionId = ragMetadataRepository.createVersion(documentId, contentHash, docsWithIds.size(), safeVersion);
+        ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "PENDING", null);
 
         try {
             // 4. 先保存切片元数据并分批写入新版本向量
@@ -794,7 +985,7 @@ public class RagService {
 
             // 5. 原子激活新版本并标记任务 READY
             ragMetadataRepository.activateVersion(documentId, versionId);
-            ragMetadataRepository.recordJob(tenantId, safeVersion, documentId, versionId, idempotencyKey, "READY", null);
+            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "READY", null);
 
             // 6. 新版本激活成功后，再清理同版本旧向量
             if (existingOpt.isPresent() && existingOpt.get().chunkIds() != null && !existingOpt.get().chunkIds().isEmpty()) {
@@ -805,7 +996,7 @@ public class RagService {
 
             return new RagVersionIngestResponse(safeTitle, safeVersion, docsWithIds.size(), false);
         } catch (Exception e) {
-            ragMetadataRepository.recordJob(tenantId, safeVersion, documentId, versionId, idempotencyKey, "FAILED", e.getMessage());
+            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "FAILED", e.getMessage());
             log.error("[RAG_VERSION_INGEST] 入库失败 title={} version={} error={}", safeTitle, safeVersion, e.getMessage(), e);
             throw e;
         }
@@ -830,12 +1021,12 @@ public class RagService {
         // 2. 查询改写：检索使用改写后的查询，生成仍使用原始 question
         String retrievalQuery = rewriteQuery(question);
 
-        // 3. Milvus 粗筛：rerank 时多召回，否则只用 k；filterExpression 限定版本
+        // 3. 混合粗筛：1) Milvus 向量检索（filterExpression 限定版本） + 2) PostgreSQL 版本关键词检索
         int candidateK = properties.isRerankEnabled()
                 ? Math.min(50, Math.max(properties.getCandidateTopK(), k))
                 : k;
 
-        List<Document> documents = vectorStore.similaritySearch(
+        List<Document> vectorDocs = vectorStore.similaritySearch(
                 SearchRequest.builder()
                         .query(retrievalQuery)
                         .topK(candidateK)
@@ -843,16 +1034,30 @@ public class RagService {
                         .filterExpression(filterExpression)
                         .build());
 
-        long searchCost = System.currentTimeMillis() - queryStart;
-        int retrieved = documents == null ? 0 : documents.size();
+        List<String> terms = extractTerms(retrievalQuery);
+        List<Document> keywordDocs = ragMetadataRepository.searchByKeywordsVersioned(
+                "default", "default", safeVersion, terms, candidateK);
 
-        log.info("[RAG_VERSION_QUERY] requestVersion={} filterExpression={} threshold={} candidateK={} retrieved={} searchCost={}ms",
+        List<Document> documents = new ArrayList<>();
+        if (vectorDocs != null) {
+            documents.addAll(vectorDocs);
+        }
+        if (keywordDocs != null) {
+            documents.addAll(keywordDocs);
+        }
+
+        long searchCost = System.currentTimeMillis() - queryStart;
+        int retrieved = documents.size();
+
+        log.info("[RAG_VERSION_QUERY] 混合粗筛 requestVersion={} filterExpression={} threshold={} vectorHits={} keywordHits={} total={} searchCost={}ms",
                 safeVersion, filterExpression, properties.getSimilarityThreshold(),
-                candidateK, retrieved, searchCost);
+                vectorDocs == null ? 0 : vectorDocs.size(),
+                keywordDocs == null ? 0 : keywordDocs.size(),
+                retrieved, searchCost);
 
         String noResultAnswer = "知识库中没有找到版本 " + safeVersion + " 的相关内容，请先上传该版本文档或换个问法。";
 
-        if (documents == null || documents.isEmpty()) {
+        if (documents.isEmpty()) {
             metricsTracker.recordRagQuery(false, searchCost, 0);
             log.info("[RAG_VERSION_QUERY] requestVersion={} filterExpression={} question={} retrievalQuery={} hits=0 searchCost={}ms 走兜底",
                     safeVersion, filterExpression, safeQuestion,
@@ -1001,8 +1206,8 @@ public class RagService {
     }
 
     /**
-     * 按 title + version 删除版本化文档：删除 Milvus 中该版本的全部 chunk + 删除对应 Redis 注册表。
-     * 不影响其它版本的同名文档，也不影响旧 rag:doc:* 文档。
+     * 按 title + version 删除版本化文档：从 PostgreSQL 查出 chunkIds → 删除 Milvus 向量 → 软删 PostgreSQL 文档与版本
+     * 不影响其它版本的同名文档，也不影响默认知识库文档。
      * synchronized 与 ingestVersioned 互斥，避免删除和上传并发冲突。
      */
     public synchronized void deleteVersionedDocument(String title, String version) {
@@ -1011,22 +1216,237 @@ public class RagService {
         }
         String safeTitle = title.trim();
         String safeVersion = normalizeVersionValue(version);
-        String registryKey = versionRegistryKey(safeTitle, safeVersion);
-        VersionedDocRecord record = readVersionedRecord(registryKey);
-
-        if (record == null) {
-            throw new IllegalArgumentException(
-                    "文档不存在：title=" + safeTitle + ", version=" + safeVersion);
+        List<String> chunkIds = ragMetadataRepository.softDeleteVersionedDocument("default", "default", safeTitle, safeVersion);
+        if (!chunkIds.isEmpty()) {
+            vectorStore.delete(chunkIds);
         }
 
-        int chunkCount = record.chunkIds() == null ? 0 : record.chunkIds().size();
-        if (record.chunkIds() != null && !record.chunkIds().isEmpty()) {
-            vectorStore.delete(record.chunkIds());
-        }
-        redisTemplate.delete(registryKey);
+        log.info("[RAG_VERSION_DELETE] source=postgresql title={} version={} deletedChunks={}",
+                safeTitle, safeVersion, chunkIds.size());
+    }
 
-        log.info("[RAG_VERSION_DELETE] title={} version={} deletedChunks={}",
-                safeTitle, safeVersion, chunkCount);
+    /** 规范化并校验 conversationId：null/空白视为未启用多轮；非空必须满足 1-64 位字母/数字/下划线/连字符 */
+    private String normalizeConversationId(String conversationId) {
+        if (conversationId == null || conversationId.isBlank()) {
+            return null;
+        }
+        String normalized = conversationId.trim();
+        if (!CONVERSATION_ID_PATTERN.matcher(normalized).matches()) {
+            throw new IllegalArgumentException("conversationId 只能包含字母、数字、下划线和连字符，长度 1-64");
+        }
+        return normalized;
+    }
+
+    /** 读取多轮会话历史；conversationId 为空或读取失败时降级为空历史，不影响本次问答 */
+    private List<Message> loadConversationHistory(String conversationId) {
+        if (conversationId == null) {
+            return List.of();
+        }
+        try {
+            List<Message> history = chatMemory.get(conversationId);
+            return history == null ? List.of() : history;
+        } catch (Exception e) {
+            log.warn("[RAG_MEMORY] 读取会话历史失败 conversationId={} error={}",
+                    conversationId, e.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 将本轮 user 问题与 assistant 回答写入同一个 chatMemory（Spring AI Message 类型）。
+     * conversationId 为空时不写；写入失败仅记录 warn，不影响本次回答返回。
+     */
+    private void saveConversationTurn(String conversationId, String question, String answer) {
+        if (conversationId == null) {
+            return;
+        }
+        try {
+            String safeAnswer = answer == null ? "" : answer;
+            chatMemory.add(conversationId,
+                    List.<Message>of(new UserMessage(question), new AssistantMessage(safeAnswer)));
+        } catch (Exception e) {
+            log.warn("[RAG_MEMORY] 写入会话记忆失败 conversationId={} error={}",
+                    conversationId, e.getMessage());
+        }
+    }
+
+    /**
+     * 多轮指代消歧查询改写：若存在历史对话，先结合历史把“它呢/这个呢”改写为完整检索词；否则走单轮改写
+     */
+    private String rewriteQuery(String question, List<Message> history) {
+        if (history == null || history.isEmpty() || !properties.isQueryRewriteEnabled()) {
+            return rewriteQuery(question);
+        }
+        StringBuilder sb = new StringBuilder();
+        int start = Math.max(0, history.size() - 6);
+        for (int i = start; i < history.size(); i++) {
+            Message msg = history.get(i);
+            String role = msg.getMessageType().name();
+            sb.append(role).append(": ").append(msg.getText()).append("\n");
+        }
+        String promptText = """
+                请结合下面的对话历史，把用户最新的追问改写成一个独立、完整、适合知识库检索的问题（消解“它/这个/那个”等指代）。
+                只输出改写后的问题本身，不要解释。
+
+                【对话历史】
+                %s
+                【最新追问】
+                %s
+                """.formatted(sb.toString(), question);
+        try {
+            String rewritten = chatClient.prompt()
+                    .user(promptText)
+                    .call()
+                    .content();
+            if (StringUtils.hasText(rewritten)) {
+                String result = rewritten.trim();
+                log.info("[RAG_REWRITE_MULTI] original={} rewritten={}",
+                        SensitiveDataMasker.maskAndTruncate(question, 60),
+                        SensitiveDataMasker.maskAndTruncate(result, 80));
+                return result;
+            }
+        } catch (Exception e) {
+            log.warn("[RAG_REWRITE_MULTI] 多轮改写失败，降级为单轮改写 error={}", e.getMessage());
+        }
+        return rewriteQuery(question);
+    }
+
+    public void saveFeedback(String question, String answer, String rating, String reason, String traceId) {
+        ragMetadataRepository.saveFeedback(question, answer, rating, reason, traceId);
+    }
+
+    public List<RagFeedbackInfo> listBadCases(int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 100));
+        return ragMetadataRepository.listBadCases(safeLimit);
+    }
+
+    /**
+     * 检索链路 Trace 调试：与 query 复用同一次检索 + 精排 + 生成结果，
+     * 返回改写后 query、粗筛命中、Rerank 前后对比、回答、来源及耗时（不会重复执行检索/LLM）。
+     * conversationId 校验、多轮记忆读取与写回逻辑与 query 完全一致。
+     */
+    public RagTraceResponse queryWithTrace(String question, Integer topK, String conversationId) {
+        long start = System.currentTimeMillis();
+        String traceId = "rag-" + Long.toHexString(start);
+
+        QueryOutcome outcome = retrieveAndGenerate(question, topK, conversationId);
+        long totalCostMs = System.currentTimeMillis() - start;
+
+        List<RagTraceResponse.TraceCandidate> afterRerank = outcome.finalRanked().stream()
+                .map(r -> new RagTraceResponse.TraceCandidate(
+                        r.document().getId(),
+                        String.valueOf(r.document().getMetadata().getOrDefault("title", "未命名文档")),
+                        Math.round(r.score() * 10000.0) / 10000.0))
+                .toList();
+
+        log.info("[RAG_TRACE] traceId={} vectorHits={} keywordHits={} searchCost={}ms totalCost={}ms",
+                traceId,
+                outcome.vectorHits(),
+                outcome.keywordHits(),
+                outcome.searchCostMs(), totalCostMs);
+
+        return new RagTraceResponse(
+                traceId,
+                question,
+                outcome.retrievalQuery(),
+                outcome.vectorHits(),
+                outcome.keywordHits(),
+                outcome.beforeRerank(),
+                afterRerank,
+                outcome.answer(),
+                outcome.sources(),
+                outcome.searchCostMs(),
+                totalCostMs
+        );
+    }
+
+    /**
+     * LLM-as-a-Judge 评估：对单次问答的忠实度、答案相关性、上下文精确率打分（0~1）。
+     * 兼容空响应、Markdown 代码块包裹与前后说明文字；分数超出 0~1 时收敛到边界。
+     */
+    public RagJudgeResponse evaluateWithJudge(String question, Integer topK) {
+        RagQueryResponse qa = query(question, topK);
+        String contexts = qa.sources() == null || qa.sources().isEmpty()
+                ? "（无召回上下文）"
+                : qa.sources().stream()
+                        .map(s -> "[" + s.title() + "] " + s.snippet())
+                        .collect(Collectors.joining("\n"));
+
+        String judgePrompt = """
+                你是一个严谨的 RAG 质量评估裁判（LLM-as-a-Judge）。请根据【用户问题】、【召回上下文】和【模型回答】，从 0 到 1 打分（保留两位小数）：
+                1. faithfulness（忠实度）：回答是否严格基于召回上下文，有无编造或幻觉。
+                2. answerRelevance（答案相关性）：回答是否直接、完整地回应了用户问题。
+                3. contextPrecision（上下文精确率）：召回上下文中有助于回答问题的有效信息占比。
+
+                请只输出合法 JSON，不要包含任何 Markdown 代码块或额外解释：
+                {"faithfulness": 0.90, "answerRelevance": 0.95, "contextPrecision": 0.85, "reason": "简短中文评价"}
+
+                【用户问题】
+                %s
+
+                【召回上下文】
+                %s
+
+                【模型回答】
+                %s
+                """.formatted(qa.question(), contexts, qa.answer());
+
+        double faithfulness = 0.0;
+        double answerRelevance = 0.0;
+        double contextPrecision = 0.0;
+        String reason = "评估解析失败";
+        try {
+            String raw = chatClient.prompt().user(judgePrompt).call().content();
+            if (!StringUtils.hasText(raw)) {
+                reason = "评估返回为空";
+            } else {
+                String cleaned = extractJudgeJson(raw);
+                if (cleaned == null) {
+                    reason = "评估解析失败：响应中未找到 JSON";
+                } else {
+                    JsonNode node = objectMapper.readTree(cleaned);
+                    if (node == null || !node.isObject()) {
+                        reason = "评估解析失败：JSON 不是对象";
+                    } else {
+                        faithfulness = clampScore(node.path("faithfulness").asDouble(0.0));
+                        answerRelevance = clampScore(node.path("answerRelevance").asDouble(0.0));
+                        contextPrecision = clampScore(node.path("contextPrecision").asDouble(0.0));
+                        String parsedReason = node.path("reason").asText("");
+                        reason = StringUtils.hasText(parsedReason) ? parsedReason.trim() : "评估完成";
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[RAG_JUDGE] 评估打分解析失败 error={}", e.getMessage());
+            reason = "评估解析异常: " + e.getMessage();
+        }
+
+        log.info("[RAG_JUDGE] faithfulness={} answerRelevance={} contextPrecision={} reason={}",
+                faithfulness, answerRelevance, contextPrecision, reason);
+        return new RagJudgeResponse(qa.question(), qa.answer(),
+                faithfulness, answerRelevance, contextPrecision, reason, qa.sources());
+    }
+
+    /** 从 LLM 评估响应中提取 JSON 对象：兼容 Markdown 代码块（```json / ```）与前后说明文字 */
+    private String extractJudgeJson(String raw) {
+        String cleaned = raw.trim()
+                .replaceAll("(?is)^```(?:json)?\\s*", "")
+                .replaceAll("(?s)\\s*```\\s*$", "")
+                .trim();
+        int start = cleaned.indexOf('{');
+        int end = cleaned.lastIndexOf('}');
+        if (start < 0 || end <= start) {
+            return null;
+        }
+        return cleaned.substring(start, end + 1);
+    }
+
+    /** 分数限制在 0~1：负数或 NaN 记为 0，大于 1 收敛为 1 */
+    private double clampScore(double value) {
+        if (Double.isNaN(value) || value < 0.0) {
+            return 0.0;
+        }
+        return Math.min(value, 1.0);
     }
 
     /**
@@ -1045,7 +1465,7 @@ public class RagService {
         return normalized;
     }
 
-    /** 版本化文档注册表 key：rag:vdoc:{sha256(title + "::" + version)} */
+    /** 版本化文档注册表 key（历史兼容，当前事实源为 PostgreSQL doc_version_tag）：rag:vdoc:{sha256(title + "::" + version)} */
     private String versionRegistryKey(String title, String version) {
         return VERSION_REGISTRY_KEY_PREFIX + sha256(title + "::" + version);
     }
