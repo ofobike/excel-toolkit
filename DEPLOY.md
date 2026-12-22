@@ -11,6 +11,7 @@
 | 端口映射 | `8088 -> 8088` | 宿主机访问 `http://localhost:8088`；服务端口在 `application-dev.yml` 中配置为 8088 |
 | Docker 网络 | `excel-net` | 后端容器与 Nacos 容器必须处于同一网络，才能通过容器名 `nacos` 互访 |
 | Nacos 容器 | `nacos`（镜像 `nacos/nacos-server:v2.2.0`） | 宿主机控制台 `http://localhost:8848/nacos`，端口映射 `8848`、`9848`、`9849` |
+| PostgreSQL 容器 | `postgre`（镜像 `postgres:16-alpine`） | 宿主机端口 `5430 -> 5432`，库名 `excel_toolkit`；需接入 `excel-net` 网络，容器内通过 `DB_URL=jdbc:postgresql://postgre:5432/excel_toolkit` 访问 |
 | Nacos 地址（容器内） | `nacos:8848` | 通过环境变量 `NACOS_ADDR` 覆盖；`application.yml` 中默认值为 `127.0.0.1:8848` |
 | Nacos 配置 | data-id：`excel-backend.yaml`，group：`DEFAULT_GROUP` | YAML 格式；应用启动时通过 `spring.config.import: nacos:excel-backend.yaml` 拉取 |
 | Nacos 注册服务名 | `excel-backend` | 对应 `spring.application.name` |
@@ -70,6 +71,9 @@ docker rm -f excel-backend
 ```powershell
 docker run -d --name excel-backend --network excel-net -p 8088:8088 `
   -e NACOS_ADDR=nacos:8848 `
+  -e DB_URL=jdbc:postgresql://postgre:5432/excel_toolkit `
+  -e DB_USERNAME=postgres `
+  -e DB_PASSWORD=postgres `
   -e SPRING_DATA_REDIS_HOST=redis `
   -e SPRING_DATA_REDIS_PORT=6379 `
   -e SERVER_PORT=8088 `
@@ -87,6 +91,7 @@ docker run -d --name excel-backend --network excel-net -p 8088:8088 `
 - `--network excel-net`：接入 `excel-net` 网络，容器内可通过 `nacos:8848` 访问 Nacos。
 - `-p 8088:8088`：将宿主机 8088 端口映射到容器 8088 端口。
 - `-e NACOS_ADDR=nacos:8848`：设置 Nacos 地址，覆盖 `application.yml` 中的默认值（必须设置）。
+- `-e DB_URL=jdbc:postgresql://postgre:5432/excel_toolkit`、`DB_USERNAME`、`DB_PASSWORD`：设置容器内 PostgreSQL 连接信息，覆盖 `application.yml` 默认的 `127.0.0.1:5430`（必须设置，且 `postgre` 需已接入 `excel-net`）。
 - `-v E:\AI\excel-toolkit\logs:/app/logs`：将容器内 `/app/logs` 挂载到宿主机，确保 OOM 自动生成的 `heap.hprof` 快照不会随容器重建丢失。
 - `--restart unless-stopped`：容器异常退出或 Docker 重启后自动拉起（手动停止除外）。
 - `excel-toolkit:1.0`：使用 2.2 步构建的镜像。
