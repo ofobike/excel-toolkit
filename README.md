@@ -4,7 +4,7 @@
 
 - 后端根包：`com.toolkit.excel`；服务端口：`8088`；Nacos 服务名/配置 data-id：`excel-backend` / `excel-backend.yaml`
 - 前端仓库：`E:\AI\sqlbot`（详见 [sqlbot/README.md](../sqlbot/README.md) 与 [sqlbot/DEPLOY.md](../sqlbot/DEPLOY.md)）
-- 学习清单与实现记录：[LEARNING.md](LEARNING.md)；阶段一知识总结：[BASICS_KNOWLEDGE.md](BASICS_KNOWLEDGE.md)；后端 Docker 发布：[DEPLOY.md](DEPLOY.md)
+- 学习清单与实现记录：[LEARNING.md](LEARNING.md)；阶段一知识总结：[BASICS_KNOWLEDGE.md](BASICS_KNOWLEDGE.md)；后端 Docker 发布：[DEPLOY.md](DEPLOY.md)；RAG 新增接口文档：[docs/API.md](docs/API.md)
 
 ## 目录
 
@@ -36,7 +36,7 @@
 后端在保留 Excel 注解驱动导入导出能力的同时，已完成企业级包结构重构（`common` / `excel` / `ai` 三大领域），并实现：
 
 - **阶段一 问答基础**：多模型/ChatClient 分层封装、Redis 多轮会话记忆、SSE 流式输出、结构化输出、Prompt 模板与 Nacos 动态配置、重试/限流/Token 用量统计。
-- **阶段二 RAG**：md/txt/PDF/Word 文档上传与解析、Markdown 标题分段 + Token 切片、Milvus 向量库、SHA-256 幂等入库、文档列表/删除、查询改写、rerank 双闸、metadata 版本隔离与 `filterExpression` 防注入、评测脚本与测试集。
+- **阶段二 RAG**：md/txt/PDF/Word 文档上传与解析、Markdown 标题分段 + Token 切片、PostgreSQL 元数据事实源（文档/版本/切片/任务/反馈）+ Milvus 向量库、混合检索（Milvus 向量 + PostgreSQL 关键词）、SHA-256 幂等入库与 Redisson 分布式锁、文档列表/软删除（PostgreSQL 事实源）、异步入库任务、查询改写、多轮指代消歧、rerank 双闸、metadata 版本隔离与 `filterExpression` 防注入、Trace 调试、LLM-as-a-Judge 评估、用户反馈与 Bad Case、评测脚本与测试集。
 - **阶段三 Tool Calling**：4 个 `@Tool` 工具、统一工具调用日志/审计切面、工具失败可恢复处理。
 - **阶段四 Agent 能力**：Advisor 组合（安全/日志/顺序追踪/记忆/RAG）、手写多步骤编排 + Spring AI Alibaba Graph 编排、可观测（traceId/MDC、内存指标、Token 用量）、安全护栏（Prompt 注入检测、检索内容注入过滤、日志脱敏、RAG 边界约束）、成本与稳定性护栏（回答缓存 → Redis 令牌桶 → 按 uid 日预算账本 → 异常人话兜底）。
 - **MCP**：本阶段暂跳过（当前 Nacos 2.2.0 服务端不支持 MCP Registry），详见 [已知限制](#12-已知限制与后续计划)。
@@ -55,6 +55,8 @@
 | 工作流编排 | Spring AI Alibaba Graph | `spring-ai-alibaba-graph-core:1.1.2.0` |
 | 注册/配置中心 | Nacos | Spring Cloud `2025.0.3` + Spring Cloud Alibaba `2025.0.0.0`；`nacos-client` 固定 `2.5.1` 以兼容 Nacos 2.2.0 服务端 |
 | 会话记忆/护栏存储 | Redis | `spring-boot-starter-data-redis`（`StringRedisTemplate`，Lua 令牌桶、`INCRBYFLOAT` 预算账本） |
+| RAG 元数据事实源 | PostgreSQL + Flyway | `postgresql` 驱动 + Spring JDBC + Flyway；启动时执行 `src/main/resources/db/migration` 下的 V1~V4 迁移，管理 `kb_document` / `kb_document_version` / `kb_chunk` / `ingestion_job` / `rag_feedback` |
+| 分布式锁 | Redisson | `redisson-spring-boot-starter`；旧版/异步入库按 `rag:lock:ingest:{tenant}:{kb}:{title}` 加锁并启用 Watchdog 自动续期 |
 | 向量库 | Milvus | collection `rag_docs`，1024 维，IVF_FLAT，COSINE |
 | 文档解析 | Apache Tika | 通过 `TikaDocumentReader` 解析 PDF / Word，限制 20MB |
 | Excel 引擎 | allbs-excel | `cn.allbs:allbs-excel:3.3.1-SB3`（仓库内自行适配 Jakarta / Spring Boot 3，源码与构件在 `libs/`，见 [libs/README.md](libs/README.md)） |
@@ -100,15 +102,18 @@
 
 ### 3.3 阶段二：RAG 知识库
 
-- **文档解析**：`POST /api/rag/upload` 支持 `.md` / `.markdown` / `.txt`（UTF-8 读取并去 BOM）与 `.pdf` / `.doc` / `.docx`（`TikaDocumentReader` 解析，限制 20MB）；文本入库接口 `POST /api/rag/ingest`。
+- **事实源与存储**：文档、版本、切片、入库任务与用户反馈的元数据存 PostgreSQL（Flyway 迁移 V1~V4）；向量存 Milvus collection `rag_docs`（1024 维，IVF_FLAT，COSINE）；多轮 RAG 会话记忆复用 Redis `ChatMemory`。Redis `rag:doc:*` / `rag:vdoc:*` 注册表为历史 key，当前入库、列表、删除不再读写。
+- **文档解析与入库**：`POST /api/rag/upload` 支持 `.md` / `.markdown` / `.txt`（UTF-8 读取并去 BOM）与 `.pdf` / `.doc` / `.docx`（`TikaDocumentReader` 解析，限制 20MB）；文本入库接口 `POST /api/rag/ingest`；异步入库接口 `POST /api/rag/ingest/async`。
 - **切片策略**：先按 Markdown 一级/二级标题（`#` / `##`）分大段并跳过目录链接行，保留标题行；段内用 `TokenTextSplitter` 按 `app.rag.chunk-size`（默认 400）切分；每个切片生成稳定 chunkId（`sha256(title:序号)` 前 32 位），写入 `title` / `section` metadata。当前未启用重叠窗口。
-- **Milvus 与 Redis 注册表**：Embedding 分批写入（`embedding-batch-size=20`）到 Milvus collection `rag_docs`；文档注册表存 Redis `rag:doc:{sha256(title)}`（内容哈希 + chunkIds）。
-- **幂等入库**：SHA-256 内容哈希；同 title 且内容未变时跳过（`skipped=true`）；内容变化时先删旧向量再分批写新向量。
-- **文档管理**：`GET /api/rag/documents`（列表：title / contentHash / chunks）、`DELETE /api/rag/documents?title=`（删 Milvus chunk + Redis 注册表，`synchronized` 与入库互斥）。
-- **查询改写**：默认开启（`app.rag.query-rewrite-enabled`），用模型把问题改写为检索查询（temperature 0），只用于检索与 snippet 匹配，最终回答仍使用用户原问题；改写失败回退原问题。
-- **Rerank 双闸**：第一道闸 Milvus 粗筛（`similarityThreshold` + `candidateTopK`）；第二道闸 `RerankService`（配置 `app.rag.rerank-url` 时调用远程 `POST /rerank` 兼容接口，失败或未配置时本地兜底：`0.7 * 向量分 + 0.3 * 关键词覆盖率`）。
-- **引用与兜底**：响应 `sources` 返回 `chunkId` / `title` / `snippet` / `score`；无命中或阈值过滤后为空时直接返回「知识库中没有找到相关内容，请先上传文档或换个问法。」，不调用模型；System Prompt 要求只依据参考资料回答并标注 `[来源: 标题]`，上下文按 `max-context-chars=4000` 截断。
-- **版本化知识库**：独立接口 `/api/rag/versions/*`；文档 metadata 增加 `version`，chunkId 为 `sha256(title::version:index)` 前 32 位；注册表独立前缀 `rag:vdoc:{sha256(title::version)}`；版本号白名单 `^[A-Za-z0-9._-]{1,64}$`，检索时拼接 `version == '{version}'` 作为 Milvus `filterExpression`，并在代码层再次按 metadata `version` 过滤；与旧 `/api/rag` 数据完全隔离。
+- **Milvus 与 PostgreSQL 元数据**：Embedding 分批写入（`embedding-batch-size=20`）到 Milvus collection `rag_docs`；Embedding 调用经过 `CachingEmbeddingModel` 装饰器（`@Primary`），优先读取 Redis 缓存 `rag:emb:{modelName}:{sha256(text)}`（float[] JSON，TTL 30 天），未命中才调用模型并回写；切片元数据写入 PostgreSQL `kb_chunk`（varchar chunkId 即 Milvus 向量 ID），文档/版本状态存 `kb_document` / `kb_document_version`。
+- **幂等入库与并发**：按 `tenantId=default` + `kbId=default` + 标题 + 内容 SHA-256 判重；同标题且内容未变时跳过（`skipped=true`）；内容变化时先在 PostgreSQL 创建新版本、保存切片元数据并写入新版本向量，再原子激活新版本，最后清理旧版本 Milvus 向量；不同标题的相同内容按内容哈希查重跳过。旧版 `ingest` 使用 Redisson 分布式锁（Watchdog 自动续期）避免同标题并发写入冲突。
+- **文档管理**：`GET /api/rag/documents` 从 PostgreSQL 事实源读取生效文档（`title` / `contentHash` / `chunks`）；`DELETE /api/rag/documents?title=` 在 PostgreSQL 事务内软删 `kb_document` 与当前版本为 `DELETED`，再删除对应 Milvus 向量（`synchronized` 与入库互斥，单实例）。
+- **混合检索（第一道闸）**：Milvus 向量粗筛（`similarityThreshold` + `candidateTopK`，rerank 开启时 `candidateK = min(50, max(candidate-top-k, topK))`）与 PostgreSQL `kb_chunk` 关键词检索（问题提取 2 字中文片段/英文词，最多取前 5 个，`ILIKE` 匹配当前生效版本切片）两路合并，按分数倒序并按 chunkId 去重。
+- **Rerank 精排（第二道闸）**：`app.rag.rerank-enabled` 开启时调用 `RerankService`；配置了 `app.rag.rerank-url` 时调用远程 `POST {rerank-url}` 兼容接口（`/v1` 自动补 `/rerank`，Bearer `rerankApiKey`，解析 `results` 或 `data` 中的 `index` + `relevance_score`/`score`），未配置或远程失败时本地兜底：`0.7 * 向量分 + 0.3 * 关键词覆盖率`；最终保留 `topK` 条。
+- **查询改写与多轮 RAG**：`app.rag.query-rewrite-enabled` 默认开启，用模型把问题改写为检索查询（temperature 0），只用于检索与 snippet 匹配，最终回答仍使用用户原问题；改写失败回退原问题。`/api/rag/query` 支持可选 `conversationId`（`^[A-Za-z0-9_-]{1,64}$`）：读取 `ChatMemory` 最近最多 6 条历史消息参与多轮改写，并在回答（含兜底回答）后把本轮 user/assistant 消息写回同一个 `ChatMemory`；空/`null` 不读写记忆，写入失败仅告警不影响回答。
+- **引用与兜底**：响应 `sources` 返回 `chunkId` / `title` / `snippet` / `score`；无命中时直接返回「知识库中没有找到相关内容，请先上传文档或换个问法。」，不调用模型；System Prompt 要求只依据参考资料回答并标注 `[来源: 标题]`，上下文按 `max-context-chars=4000` 截断，检索内容经 `sanitizeRetrievedText` 过滤疑似注入行。
+- **异步任务 / Trace / 评估 / 反馈**：`/api/rag/ingest/async` 按幂等键创建或复用任务（同内容 `PENDING`/`PROCESSING`/`READY` 直接复用不重复提交，`FAILED` 重置为 `PENDING` 重试），状态 `PENDING → PROCESSING → READY/FAILED`，可通过 `GET /api/rag/jobs/{jobId}` 与 `GET /api/rag/jobs?limit=`（`limit` 收敛 1~100）查询；`/api/rag/query/trace` 与 `query` 共用同一次检索+精排+生成，不再重复检索/重复调用模型；`/api/rag/eval/judge` 做 LLM-as-a-Judge 打分（兼容代码块/空响应，分数收敛 0~1）；`/api/rag/feedback` 与 `/api/rag/feedback/badcases` 收集赞/踩与点踩 Bad Case。详见 [docs/API.md](docs/API.md)。
+- **版本化知识库**：独立接口 `/api/rag/versions/*`；业务版本号存 PostgreSQL `kb_document_version.doc_version_tag`（`kb_id` 固定 `default`，不再借用 `kb_id`），版本号白名单 `^[A-Za-z0-9._-]{1,64}$`；文档 metadata 增加 `version`，chunkId 为 `sha256(title::version:index)` 前 32 位；检索时拼接 `version == '{version}'` 作为 Milvus `filterExpression`，并在代码层再次按 metadata `version` 过滤；与旧 `/api/rag` 数据隔离。版本化文档列表/删除同样以 PostgreSQL 为事实源。
 - **评测脚本与测试集**：`rag-eval.json`（16 例，Q01–Q14 知识库内问题 + Q15/Q16 库外拒答反例）与 `scripts/rag-eval.ps1`（PowerShell 7）。
 
 ### 3.4 阶段三：Tool Calling
@@ -153,14 +158,14 @@
 
 ### 3.9 成本与稳定性护栏
 
-护栏由 `AiGuardAspect` 以 AOP 串行链实现，**当前只覆盖旧单轮入口** `POST /api/chat/ask`（scene=`chat`）与 `POST /api/rag/query`（scene=`rag`）：
+护栏由 `AiGuardAspect` 以 AOP 串行链实现，**当前只覆盖旧单轮入口** `POST /api/chat/ask`（scene=`chat`）与 `POST /api/rag/query`（scene=`rag`）；新增的 `/api/rag/ingest/async`、`/api/rag/jobs*`、`/api/rag/query/trace`、`/api/rag/eval/judge`、`/api/rag/feedback*` 不在该 AOP 保护范围内（`query/trace`、`eval/judge` 内部会执行检索/模型调用，但没有回答缓存/令牌桶/日预算）：
 
-1. **回答缓存**：成功且 `data` 非空的响应 JSON 写入 Redis，TTL 默认 30 分钟；key 为 `ai:cache:{scene}:{uid}:{sha256(scene|question|sortedParams) 前 32 位}`，**精确匹配**（问题原文 + 参数完全一致才命中）；命中时直接返回，不调用模型、不消耗令牌、不扣预算。
+1. **回答缓存**：成功且 `data` 非空的响应 JSON 写入 Redis，TTL 默认 30 分钟；key 为 `ai:cache:{scene}:{uid}:{sha256(scene|question|sortedParams) 前 32 位}`，**精确匹配**（问题原文 + 参数完全一致才命中；`rag` 场景参数含 `topK` 与非空 `conversationId`，不同多轮会话不串用缓存）；命中时直接返回，不调用模型、不消耗令牌、不扣预算。
 2. **Redis 令牌桶**（`AiTokenBucketService`）：Redis + Lua 原子实现；key `ai:rate:{scene}:{uid}`（Hash：`tokens` / `lastRefill`），容量默认 20，每 60 秒补 1 个令牌，`EXPIRE max(60, capacity * refillSeconds * 2)` 秒自愈；不足时返回「请求过于频繁，请稍后再试」。Redis 异常时 fail-open 并记录 warn。
 3. **按 uid 日预算账本**（`AiBudgetLedgerService`）：key `ai:budget:{uid}:{yyyyMMdd}`（`Asia/Shanghai` 自然日），`INCRBYFLOAT` 原子累加本次请求 Token，每次累加刷新 `EXPIRE budget-ttl`（默认 2 天）自愈；已用 ≥ `daily-budget-tokens`（默认 50000）时拒绝并返回「今日 AI 使用额度已用完，请明天再试」。Token 由 `AiBudgetUsageAspect` 拦截 `TokenUsageTracker.record` 累加到当前请求 `AiGuardContext`（ThreadLocal），请求结束时统一记账并清理。
 4. **异常人话兜底**（`AiGuardExceptionHandler`，仅作用于 AI 控制器，不含 `RagVersionController`）：限流、预算、模型连接失败/超时（`ResourceAccessException` / `SocketTimeoutException`）、模型 HTTP 错误（429 / 5xx / 其他）统一返回可读中文文案。
 5. **uid 上下文**：`X-User-Id` 请求头（默认名，可由 `app.ai.guard.user-id-header` 配置）经 `UserContextFilter` 校验 `^[A-Za-z0-9._-]{1,64}$` 后写入 MDC，非法/缺失时使用 `anonymous`；不同 uid 的缓存 key、令牌桶 key、预算账本 key 相互隔离。
-6. **日志/重启存活**：缓存、令牌桶、预算账本、会话记忆与 RAG 注册表均落 Redis，后端重启后仍保留（受各自 TTL 约束）；内存指标与 Token 用量统计会清零。状态可通过 `GET /api/chat/guard/status` 或前端 `/agent/guard` 查看。
+6. **日志/重启存活**：缓存、令牌桶、预算账本与会话记忆均落 Redis，后端重启后仍保留（受各自 TTL 约束）；RAG 文档/版本/切片/任务/反馈元数据已落 PostgreSQL 事实源（Milvus 存向量）。内存指标与 Token 用量统计会清零。状态可通过 `GET /api/chat/guard/status` 或前端 `/agent/guard` 查看。
 
 ### 3.10 MCP（暂跳过）
 
@@ -179,13 +184,16 @@ E:\AI\excel-toolkit
 ├── DEPLOY.md                        # 后端 Docker 发布与 JVM 诊断文档
 ├── LEARNING.md                      # Spring AI 学习清单与各阶段实现/评测记录
 ├── BASICS_KNOWLEDGE.md              # 阶段一基础知识总结
+├── INTERVIEW_QA.md                  # Spring AI 多轮对话与会话记忆面试题及参考答案
+├── docs/API.md                      # RAG 新增接口文档（异步任务/多轮 RAG/Trace/Judge/反馈）
 ├── rag-eval.json                    # RAG 评测集（16 例，含 Q15/Q16 拒答反例）
 ├── scripts/rag-eval.ps1             # RAG 评测脚本（PowerShell 7）
 ├── libs/                            # allbs-excel 3.3.1-SB3 源码与本地 Maven 构件
 └── src/main
     ├── resources
-    │   ├── application.yml          # 端口 profile=dev、Nacos 注册/配置、导入 excel-backend.yaml
+    │   ├── application.yml          # 端口 profile=dev、Nacos 注册/配置、PostgreSQL 数据源、Flyway、导入 excel-backend.yaml
     │   ├── application-dev.yml      # server.port=8088、上传大小 100MB、allbs-excel 配置
+    │   ├── db/migration/            # Flyway 迁移 V1~V4（RAG 元数据表、唯一索引、doc_version_tag、rag_feedback）
     │   ├── logback-spring.xml       # 控制台/文件日志、traceId 格式、按 profile 分级
     │   └── static/index.html        # 后端自带 Excel 测试页面
     └── java/com/toolkit/excel
@@ -201,12 +209,12 @@ E:\AI\excel-toolkit
         │   └── service/                         # TestDataService、PreviewService、AsyncImportService、ProgressService、DictServiceImpl
         ├── ai
         │   ├── advisor/                         # PromptSafetyAdvisor、AiLoggingAdvisor、AiTraceAdvisor、AiStreamLoggingAdvisor、AiAdvisorConfig
-        │   ├── config/                          # AiChatConfig、AiChatProperties、RagProperties、AiGuardProperties、ChatRateLimitFilter
+        │   ├── config/                          # AiChatConfig、AiChatProperties、RagProperties、AiGuardProperties、ChatRateLimitFilter、RagAsyncConfig、CachingEmbeddingModel、EmbeddingCacheConfig
         │   ├── controller/                      # 聊天/RAG/版本化 RAG/工具/Advisor/编排/指标/护栏/Nacos 控制器
         │   │   └── exception/                   # ChatExceptionHandler、RagVersionExceptionHandler、AiGuardExceptionHandler
         │   ├── dto
-        │   │   ├── request/                     # ChatRequest、RagIngestRequest、RagQueryRequest、RagVersion*Request
-        │   │   └── response/                    # ChatResponse、ChatSessionResponse、Rag*Response、WorkflowResponse 等
+        │   │   ├── request/                     # ChatRequest、RagIngestRequest、RagQueryRequest、RagFeedbackRequest、RagVersion*Request
+        │   │   └── response/                    # ChatResponse、ChatSessionResponse、Rag*Response、IngestionJobInfo、RagTraceResponse、RagJudgeResponse、RagFeedbackInfo、WorkflowResponse 等
         │   ├── entity/                          # ChatMessage、PersonInfo
         │   ├── memory/RedisChatMemoryRepository.java
         │   ├── security/                        # PromptSecurityGuard、SensitiveDataMasker
@@ -216,6 +224,7 @@ E:\AI\excel-toolkit
         │       ├── rag/                         # RagService、RerankService
         │       ├── tool/                        # AssistantTools、ToolCallLoggingAspect
         │       └── workflow/                    # AgentWorkflowService、WorkflowGraphService
+        ├── repository/RagMetadataRepository.java # RAG PostgreSQL 事实源仓储（文档/版本/切片/任务/反馈）
         └── test/                                # 独立 main 方法测试类（输出到 D:/excel-output/）
 ```
 
@@ -231,16 +240,17 @@ E:\AI\excel-toolkit
 | `excel.listener` | 进度监听与 SSE 推送 | `ConsoleProgressListener`、`SseProgressListener`、`SseImportProgressListener` |
 | `excel.service` | 测试数据、预览会话、异步任务、进度管理、字典服务 | `TestDataService`、`PreviewService`、`AsyncImportService`、`ProgressService`、`DictServiceImpl` |
 | `ai.advisor` | Advisor 链组件与 RAG Advisor 配置 | `PromptSafetyAdvisor`、`AiLoggingAdvisor`、`AiTraceAdvisor`、`AiStreamLoggingAdvisor`、`AiAdvisorConfig` |
-| `ai.config` | AI/RAG/护栏配置绑定、ChatClient/ChatMemory Bean、内存限流过滤器 | `AiChatConfig`、`AiChatProperties`、`RagProperties`、`AiGuardProperties`、`ChatRateLimitFilter` |
+| `ai.config` | AI/RAG/护栏配置绑定、ChatClient/ChatMemory Bean、异步入库线程池、Embedding 缓存、内存限流过滤器 | `AiChatConfig`、`AiChatProperties`、`RagProperties`、`AiGuardProperties`、`ChatRateLimitFilter`、`RagAsyncConfig`、`CachingEmbeddingModel`、`EmbeddingCacheConfig` |
 | `ai.controller` | AI/RAG/工具/编排/指标/护栏/配置接口 | `OpenAIChatController`、`ChatSessionController`、`StructuredChatController`、`ToolChatController`、`AdvisorChatController`、`WorkflowChatController`、`WorkflowGraphController`、`RagController`、`RagVersionController`、`MetricsController`、`UsageController`、`AiGuardController`、`NacosConfigController` |
 | `ai.controller.exception` | 分组异常处理 | `ChatExceptionHandler`、`RagVersionExceptionHandler`、`AiGuardExceptionHandler` |
-| `ai.dto.request` / `ai.dto.response` | 请求/响应 record（含 Bean Validation 与版本化 DTO） | `ChatRequest`、`RagVersionQueryRequest`、`WorkflowResponse` 等 |
+| `ai.dto.request` / `ai.dto.response` | 请求/响应 record（含 Bean Validation、版本化与 RAG 新增 DTO） | `ChatRequest`、`RagQueryRequest`、`RagFeedbackRequest`、`IngestionJobInfo`、`RagTraceResponse`、`RagJudgeResponse`、`RagFeedbackInfo`、`RagVersionQueryRequest`、`WorkflowResponse` 等 |
 | `ai.entity` | 领域对象 | `ChatMessage`、`PersonInfo` |
 | `ai.memory` | Redis 会话记忆仓储 | `RedisChatMemoryRepository` |
 | `ai.security` | Prompt 注入检测与日志脱敏 | `PromptSecurityGuard`、`SensitiveDataMasker` |
 | `ai.service.chat` | 模型调用编排、SSE、Token 与指标统计 | `AiChatService`、`SseStreamService`、`TokenUsageTracker`、`AiMetricsTracker` |
 | `ai.service.guard` | 成本与稳定性护栏串行链 | `AiGuardAspect`、`AiAnswerCacheService`、`AiTokenBucketService`、`AiBudgetLedgerService`、`AiBudgetUsageAspect`、`AiGuardStatusService`、`UserContext` / `UserContextFilter` |
-| `ai.service.rag` | RAG 入库/问答/版本隔离与 rerank | `RagService`、`RerankService` |
+| `ai.service.rag` | RAG 入库/异步任务/多轮问答/Trace/Judge/反馈/版本隔离与 rerank | `RagService`、`RerankService` |
+| `repository` | RAG PostgreSQL 元数据事实源 | `RagMetadataRepository` |
 | `ai.service.tool` | `@Tool` 工具与审计切面 | `AssistantTools`、`ToolCallLoggingAspect` |
 | `ai.service.workflow` | 手写与 Graph 多步骤编排 | `AgentWorkflowService`、`WorkflowGraphService` |
 | `test` | 独立测试类（main 方法） | `ExcelChartTest`、`FlattenPropertyTest` 等 |
@@ -351,7 +361,7 @@ E:\AI\sqlbot
 
 ### 6.1 RAG 入库与查询双闸 / 版本隔离
 
-**入库（旧版 `/api/rag/ingest|upload`，版本化 `/api/rag/versions/ingest|upload`）**
+**入库（旧版 `/api/rag/ingest|upload|ingest/async`，版本化 `/api/rag/versions/ingest|upload`）**
 
 ```text
 上传文件/文本
@@ -361,9 +371,10 @@ E:\AI\sqlbot
         │
         ▼
 计算 contentHash = SHA-256(content)
-查 Redis 注册表：rag:doc:{sha256(title)} 或 rag:vdoc:{sha256(title::version)}
+查 PostgreSQL 事实源当前生效版本（旧版按 title；版本化按 title + doc_version_tag）
   ├─ 同 title（+version）且哈希一致 → 幂等跳过（skipped=true）
-  └─ 否则：旧 chunk 存在 → 先删旧向量
+  ├─ 同知识库已有相同内容文档 → 按内容哈希查重跳过（返回已有 title/chunks，skipped=true）
+  └─ 否则：创建文档/新版本记录（PENDING），先写新版本切片元数据与向量
         │
         ▼
 切片：按 Markdown # / ## 分大段（跳过目录链接行），段内 TokenTextSplitter(chunk-size=400)
@@ -374,25 +385,34 @@ E:\AI\sqlbot
 分批 embedding（batch=20）写入 Milvus collection rag_docs
         │
         ▼
-更新 Redis 注册表（title / [version] / contentHash / chunkIds）
+原子激活新版本（version=READY 且切换 kb_document.current_version_id）→ 任务 READY
+        │
+        ▼
+清理旧版本向量（新版本激活成功后）
 ```
 
-**查询（旧版 `/api/rag/query`）**
+- 旧版 `ingest` 使用 Redisson 分布式锁 `rag:lock:ingest:{tenant}:{kb}:{title}`（Watchdog 自动续期）避免同标题并发写入；版本化 `ingestVersioned` 与删除操作仍用 `synchronized`（单实例互斥）。
+- 异步入库 `/api/rag/ingest/async` 先按 `sha256(tenant:kb:title:contentHash)` 创建或复用 `ingestion_job`：状态 `PENDING → PROCESSING → READY/FAILED`；已存在 `PENDING`/`PROCESSING`/`READY` 任务直接复用不重复提交，已存在 `FAILED` 任务重置为 `PENDING`（保留 `retryCount`）后重试；`documentId`/`versionId` 在创建版本后回填，失败时 `errorMessage` 写入原因且 `retryCount` 加 1。
+- 文档列表与删除均以 PostgreSQL 为事实源：`GET /api/rag/documents` 查询生效文档；`DELETE /api/rag/documents?title=` 在事务内将 `kb_document` 与当前版本软删为 `DELETED`，再删除对应 Milvus 向量。历史 Redis `rag:doc:*` / `rag:vdoc:*` 注册表不再写入或依赖。
+
+**查询（旧版 `/api/rag/query`，支持可选 conversationId）**
 
 ```text
-用户问题
+用户问题（+ 可选 conversationId，格式 ^[A-Za-z0-9_-]{1,64}$；空/null 表示不启用多轮）
   │ PromptSecurityGuard.assertSafeUserInput（命中注入直接拒绝）
   ▼
-查询改写 rewriteQuery（app.rag.query-rewrite-enabled，只用于检索；失败回退原问题）
+conversationId 非空：读取 ChatMemory 历史（Redis ai:chat:memory{conversationId}）
+  ▼
+查询改写 rewriteQuery（app.rag.query-rewrite-enabled，只用于检索；多轮时带最多 6 条历史消歧；失败回退原问题）
   │
   ▼
-第一道闸：Milvus 相似度粗筛
-  topK = 请求 topK（上限 20）或 app.rag.top-k；rerank 开启时 candidateK = min(50, max(candidate-top-k, topK))
-  similarityThreshold = app.rag.similarity-threshold（默认 0.5）
-  │ 无命中 → 返回兜底话术（不调用 LLM，sources=[]）
-  ▼
-按分数倒序 + 按 chunkId 去重
-  │
+第一道闸：混合粗筛
+  ├─ Milvus 向量检索
+  │    topK = 请求 topK（上限 20）或 app.rag.top-k；rerank 开启时 candidateK = min(50, max(candidate-top-k, topK))
+  │    similarityThreshold = app.rag.similarity-threshold（默认 0.5）
+  └─ PostgreSQL kb_chunk 关键词检索（ILIKE，最多前 5 个关键词，匹配当前生效版本切片）
+  两路合并 → 按分数倒序 + 按 chunkId 去重
+  │ 无命中 → 返回兜底话术（不调用 LLM，sources=[]）；conversationId 非空时兜底回答也写入记忆
   ▼
 第二道闸：Rerank 精排
   ├─ 配置了 app.rag.rerank-url：POST {rerankUrl}（兼容 /v1 自动补 /rerank），Bearer rerankApiKey
@@ -405,22 +425,26 @@ E:\AI\sqlbot
 sources 返回 chunkId/title/snippet(200 字)/score(4 位小数)
   │
   ▼
-用【原始问题】+ 参考资料调用模型（temperature 与系统模板来自 AiChatProperties）
+用【原始问题】+ 参考资料调用模型
   → 回答标注 [来源: 标题]；记录 [RAG_QUERY] 与指标/Token
+  → conversationId 非空：本轮 UserMessage(question) + AssistantMessage(answer) 写入同一 ChatMemory（写入失败仅 warn）
 ```
+
+- 新增接口 `/api/rag/query/trace` 与 `query` 共用同一次检索+精排+生成（`beforeRerank`/`afterRerank`/`answer`/`sources` 来自同一次执行，不重复检索/不重复调用 LLM）；`/api/rag/eval/judge` 执行一次问答后由裁判模型对忠实度/答案相关性/上下文精确率打分（0~1，兼容代码块与空响应）；`/api/rag/feedback*` 记录赞/踩反馈与点踩 Bad Case。字段与示例见 [docs/API.md](docs/API.md)。
+- 旧 `/api/rag/query` **不按版本过滤**，始终检索默认知识库；版本化问答只走 `/api/rag/versions/*`。
 
 **版本化查询（`/api/rag/versions/query`）差异**
 
 ```text
 version 白名单校验 ^[A-Za-z0-9._-]{1,64}$（不合法直接报错）
   → filterExpression = "version == '{version}'" 作为 Milvus 检索过滤条件（防表达式注入）
-  → Milvus 粗筛 + Rerank 精排同旧版
+  → Milvus 粗筛 + PostgreSQL 版本关键词召回（按 doc_version_tag）+ Rerank 精排
   → 代码层防御性二次过滤：只保留 metadata.version == 请求 version 的 chunk
   → 上下文来源额外标注 | 版本: {version}，System Prompt 限定只依据该版本资料回答
   → scene = rag-version
 ```
 
-- 旧注册表 `rag:doc:*` 与版本注册表 `rag:vdoc:*` 相互独立；旧 `/api/rag/query` **不按版本过滤**，版本化问答只走 `/api/rag/versions/*`。
+- 版本化文档元数据以 PostgreSQL 为事实源：业务版本号存 `kb_document_version.doc_version_tag`（`kb_id` 固定 `default`，不再借用 `kb_id`）；历史 Redis `rag:vdoc:*` 注册表不再写入。旧 `/api/rag/query` 不分版本，版本化问答只走 `/api/rag/versions/*`。
 
 ### 6.2 多步骤编排：手写版 vs Graph
 
@@ -479,7 +503,7 @@ AiGuardAspect（仅拦截 OpenAIChatController.ask["chat"] 与 RagController.que
 AiGuardExceptionHandler：限流/预算/模型网络与 HTTP 异常 → 人话兜底
 ```
 
-> 注意：护栏 AOP **不拦截** 流式、多轮会话、结构化、工具、Advisor、编排与版本化知识库接口；回答缓存为精确匹配，不做语义缓存。Redis 异常时缓存/令牌桶/预算均降级放行并记录 warn。
+> 注意：护栏 AOP **不拦截** 流式、`/api/chat/session/*` 等其他多轮会话入口、结构化、工具、Advisor、编排与版本化知识库接口；回答缓存为精确匹配，不做语义缓存。Redis 异常时缓存/令牌桶/预算均降级放行并记录 warn。
 
 ---
 
@@ -527,29 +551,39 @@ AiGuardExceptionHandler：限流/预算/模型网络与 HTTP 异常 → 人话�
 
 心跳为 SSE 注释行 `:ping`（每 15 秒），连接超时 5 分钟；流式模型调用超时由 `app.ai.stream-timeout`（默认 120s）控制。
 
-### 7.2 RAG 接口（旧版，`/api/rag/**`）
+### 7.2 RAG 接口（`/api/rag/**`，旧版 + 新增）
 
 | 方法 | 路径 | 请求 | 说明 |
 | --- | --- | --- | --- |
-| POST | `/api/rag/ingest` | JSON `{title?, content}` | 文本入库（content 最长 200000 字） |
+| POST | `/api/rag/ingest` | JSON `{title?, content}` | 文本入库（content 最长 200000 字）；PostgreSQL 事实源幂等判断 |
 | POST | `/api/rag/upload` | multipart `file` | 文件上传入库：`.md/.markdown/.txt`（UTF-8 去 BOM）或 `.pdf/.doc/.docx`（Tika，≤20MB） |
-| POST | `/api/rag/query` | JSON `{question, topK?}` | 检索问答；受护栏 AOP 保护（scene=`rag`） |
-| GET | `/api/rag/documents` | - | 旧知识库文档列表（`title / contentHash / chunks`） |
-| DELETE | `/api/rag/documents?title=` | - | 按 title 删除 Milvus 向量与 Redis 注册表 |
+| POST | `/api/rag/ingest/async` | JSON `{title?, content}` | 异步文本入库，立即返回 `IngestionJobInfo`；同 title+content 幂等复用，`FAILED` 可重试 |
+| GET | `/api/rag/jobs/{jobId}` | - | 查询单个异步入库任务；任务不存在返回 `success=false` 与可读错误 |
+| GET | `/api/rag/jobs?limit=` | - | 最近异步入库任务列表；`limit` 默认 20、收敛 1~100，按 id 倒序 |
+| POST | `/api/rag/query` | JSON `{question, topK?, conversationId?}` | 检索问答；`conversationId` 可选（`^[A-Za-z0-9_-]{1,64}$`），传入后读写会话记忆并做多轮指代消歧；受护栏 AOP 保护（scene=`rag`），缓存 key 包含非空 `conversationId` |
+| POST | `/api/rag/query/trace` | JSON `{question, topK?, conversationId?}` | 单次检索+生成链路 Trace（改写 query、粗筛命中、Rerank 前后、answer、sources、耗时），与 `query` 共用同一次检索/生成 |
+| POST | `/api/rag/eval/judge` | JSON `{question, topK?}` | LLM-as-a-Judge 评估（忠实度/答案相关性/上下文精确率，分数 0~1；兼容代码块与空响应） |
+| POST | `/api/rag/feedback` | JSON `{question, answer?, rating, reason?, traceId?}` | 提交赞/踩反馈；`rating` 仅 `UP`/`DOWN`，`traceId` ≤64 |
+| GET | `/api/rag/feedback/badcases?limit=` | - | 点踩 Bad Case 列表；`limit` 默认 20、收敛 1~100 |
+| GET | `/api/rag/documents` | - | 知识库文档列表（PostgreSQL 事实源：`title / contentHash / chunks`） |
+| DELETE | `/api/rag/documents?title=` | - | 按 title 在 PostgreSQL 软删文档与当前版本，并删除对应 Milvus 向量 |
 
-返回结构：入库 `RagIngestResponse(title, chunks, skipped)`；问答 `RagQueryResponse(question, answer, sources[{chunkId,title,snippet,score}])`。
+返回结构：入库 `RagIngestResponse(title, chunks, skipped)`；问答 `RagQueryResponse(question, answer, sources[{chunkId,title,snippet,score}])`；异步任务 `IngestionJobInfo(id, tenantId, kbId, documentId, versionId, status, retryCount, idempotencyKey, errorMessage, createdAt, updatedAt)`；Trace `RagTraceResponse`；评估 `RagJudgeResponse(question, answer, faithfulness, answerRelevance, contextPrecision, reason, sources)`；反馈 `RagFeedbackInfo(id, question, answer, rating, reason, traceId, createdAt)`。新增接口的完整字段、示例与错误响应见 [docs/API.md](docs/API.md)。
+
+> 旧 `/api/rag/query` **不按版本过滤**，始终检索默认知识库（传入 `conversationId` 时仅增加多轮改写与记忆，不改变检索范围）。
 
 ### 7.3 版本化 RAG 接口（`/api/rag/versions/**`）
 
 | 方法 | 路径 | 请求 | 说明 |
 | --- | --- | --- | --- |
-| POST | `/api/rag/versions/ingest` | JSON `{title?, version, content}` | 版本化文本入库；`version` 必填且满足白名单 |
+| POST | `/api/rag/versions/ingest` | JSON `{title?, version, content}` | 版本化文本入库；`version` 必填且满足白名单 `^[A-Za-z0-9._-]{1,64}$` |
 | POST | `/api/rag/versions/upload` | multipart `file` + `version` | 版本化文件上传（支持 md/markdown/txt/pdf/doc/docx，≤20MB） |
 | POST | `/api/rag/versions/query` | JSON `{question, version, topK?}` | 仅在该版本 chunk 内检索并生成回答 |
 | GET | `/api/rag/versions/documents?version=` | - | 版本化文档列表；`version` 可选，不传返回全部版本 |
-| DELETE | `/api/rag/versions/documents?title=&version=` | - | 删除指定 title + version 的向量与注册表（不影响其他版本与旧文档） |
+| DELETE | `/api/rag/versions/documents?title=&version=` | - | 删除指定 title + version（PostgreSQL 软删对应版本并删除对应 Milvus 向量；不影响其他版本与旧文档） |
 
-返回结构：入库 `RagVersionIngestResponse(title, version, chunks, skipped)`；问答 `RagVersionQueryResponse(question, version, answer, sources)`；列表项 `RagVersionDocumentInfo(title, version, contentHash, chunks)`。版本化接口有独立异常处理 `RagVersionExceptionHandler`，**不经过**旧 RAG 护栏 AOP。
+- 版本化文档元数据以 PostgreSQL 为事实源：业务版本号存 `kb_document_version.doc_version_tag`，`kb_id` 固定 `default`；`chunk` metadata 带 `version`，查询通过 Milvus `filterExpression` 与代码层二次过滤实现版本隔离。
+- 返回结构：入库 `RagVersionIngestResponse(title, version, chunks, skipped)`；问答 `RagVersionQueryResponse(question, version, answer, sources)`；列表项 `RagVersionDocumentInfo(title, version, contentHash, chunks)`。版本化接口有独立异常处理 `RagVersionExceptionHandler`，**不经过**旧 RAG 护栏 AOP。
 
 ### 7.4 Excel 接口（按控制器分组）
 
@@ -588,12 +622,13 @@ AiGuardExceptionHandler：限流/预算/模型网络与 HTTP 异常 → 人话�
 | `ai:cache:{scene}:{uid}:{sha256 前 32 位}` | String（JSON `ApiResponse`） | `AiAnswerCacheService` / `AiGuardAspect` | 回答缓存；`scene` 为 `chat` / `rag`；哈希原文由 scene、question 与排序后的参数拼接而成；精确匹配 | `app.ai.guard.cache-ttl`，默认 30 分钟 |
 | `ai:rate:{scene}:{uid}` | Hash（`tokens`、`lastRefill`） | `AiTokenBucketService`（Lua 脚本） | 每 uid 每场景令牌桶；默认容量 20，每 60 秒补 1 个令牌，每次访问 `EXPIRE` 自愈 | `max(60, capacity * refillSeconds * 2)` 秒；默认 `20*60*2=2400` 秒 |
 | `ai:budget:{uid}:{yyyyMMdd}` | String（数值） | `AiBudgetLedgerService` | 按 uid + `Asia/Shanghai` 自然日累计的 Token 消耗，`INCRBYFLOAT` 原子累加 | `app.ai.guard.budget-ttl`，默认 2 天，每次累加刷新 |
-| `rag:doc:{sha256(title)}` | String（JSON） | `RagService`（旧版入库） | 旧知识库文档注册表：`{title, contentHash, chunkIds}` | 无 TTL，删除文档时删除 |
-| `rag:vdoc:{sha256(title::version)}` | String（JSON） | `RagService`（版本化入库） | 版本化文档注册表：`{title, version, contentHash, chunkIds}` | 无 TTL，按 title+version 删除时删除 |
 
 - 前缀均可通过配置调整：`app.ai.guard.cache-key-prefix`、`rate-key-prefix`、`budget-key-prefix`；会话记忆前缀固定为 `ai:chat:memory`。
+- RAG 文档/版本/切片/任务/反馈元数据已迁至 PostgreSQL 事实源（Flyway V1~V4），当前入库、列表、删除不再读写 Redis 注册表；历史环境可能残留 `rag:doc:{sha256(title)}`、`rag:vdoc:{sha256(title::version)}` key，可在确认无旧数据后清理。
+- 旧版/异步入库使用 Redisson 分布式锁 `rag:lock:ingest:{tenant}:{kb}:{title}`（Watchdog 自动续期），不属于上述业务 key。
+- Embedding 缓存由 `CachingEmbeddingModel` 写入 `rag:emb:{modelName}:{sha256(text)}`（float[] JSON，TTL 30 天），相同切片文本直接复用向量；Redis 读写失败按未命中处理并记录 warn。
 - 向量数据存 Milvus collection `rag_docs`，不在 Redis；版本化 chunk 通过 `version` metadata 与 `filterExpression` 过滤。
-- 缓存、令牌桶、预算账本、会话记忆均为 Redis 持久化（受 TTL 约束），后端重启后保留；`keys` 仅用于演示/小数据量场景扫描注册表与缓存样例。
+- 缓存、令牌桶、预算账本、会话记忆均为 Redis 持久化（受 TTL 约束），后端重启后保留；`keys` 仅用于演示/小数据量场景扫描缓存样例（会话记忆会话列表使用 `SCAN`）。
 
 ---
 
@@ -729,6 +764,7 @@ app:
 > - 上表 `app.ai.guard.*`、`app.rag.*` 默认值均与 `AiGuardProperties`、`RagProperties` 字段默认值一致；`AiChatProperties`、`RagProperties`、`AiGuardProperties`、`DemoAppProperties` 均带 `@RefreshScope`，在 Nacos 修改后无需重启即可生效。
 > - 若某项未配置，使用代码默认值：`demo.app` 默认 `app-name=excel-toolkit`、`version=1.0.0`、`feature-switch=false`。
 > - 本机开发可用 Nacos 占位符 `${OPENAI_API_KEY:}` 引用容器/宿主机环境变量；Docker 启动时通过 `-e OPENAI_API_KEY=...`、`-e RERANK_API_KEY=...` 注入，密钥不进入 Git 与镜像。
+> - 新增的 RAG 元数据事实源通过 `application.yml` 中的 `spring.datasource`（环境变量 `DB_URL` / `DB_USERNAME` / `DB_PASSWORD`，默认地址 `jdbc:postgresql://127.0.0.1:5430/excel_toolkit`）与 `spring.flyway` 配置；线上请通过环境变量注入数据库账号密码，不要把真实密码写入仓库或 Nacos 明文。
 > - `app.rag.rerank-top-k` 字段在 `RagProperties` 中保留，但当前 `RagService` 最终保留条数由请求 `topK` 或 `app.rag.top-k` 决定。
 
 ### 9.1 Nacos 动态刷新示例（保留原使用说明）
@@ -777,7 +813,8 @@ curl http://localhost:8088/api/nacos-config/get
 | JDK / Maven | JDK 17+（本机 JDK 25 亦验证过）、Maven 3.6+ | 编译目标 Java 17；Docker 运行镜像为 JDK 21 |
 | Node.js / npm | Node 18+（建议） | 前端构建；`npm run build` 产出 `dist/` |
 | Nacos | `127.0.0.1:8848`（服务端 2.2.0；容器名 `nacos`，端口 8848/9848/9849） | 注册中心 + 配置中心；需存在 `excel-backend.yaml`（group `DEFAULT_GROUP`）；容器内用 `NACOS_ADDR=nacos:8848` |
-| Redis | `127.0.0.1:6379`（容器名 `redis`） | 会话记忆、回答缓存、令牌桶、日预算账本、RAG 注册表 |
+| Redis | `127.0.0.1:6379`（容器名 `redis`） | 会话记忆、回答缓存、令牌桶、日预算账本（历史 RAG 注册表 key 已不再写入） |
+| PostgreSQL | `127.0.0.1:5430/excel_toolkit`（`DB_URL` 可覆盖；容器内可指向 `postgre:5432`） | RAG 元数据事实源（文档/版本/切片/任务/反馈），Flyway 启动自动迁移；账号密码通过 `DB_USERNAME` / `DB_PASSWORD` 环境变量注入 |
 | Milvus | `127.0.0.1:19530`（如部署在宿主机，容器内用 `host.docker.internal`） | 向量库；collection `rag_docs`，1024 维，IVF_FLAT，COSINE；`initialize-schema: true` |
 | Docker 网络 | `excel-net` | 后端容器 `excel-backend`、前端容器 `sqlbot-web`、`nacos`、`redis` 需在同一网络，nginx 才能通过容器名访问后端 |
 
@@ -789,7 +826,7 @@ mvn clean package
 mvn spring-boot:run
 ```
 
-或执行 `./run.sh`（内部执行 `mvn spring-boot:run`）。启动成功后访问 `http://localhost:8088` 打开测试页面。运行前需保证 Nacos / Redis / Milvus 就绪，并在 Nacos 中配置好 `excel-backend.yaml` 与环境变量（`OPENAI_API_KEY`、`RERANK_API_KEY` 等）。
+或执行 `./run.sh`（内部执行 `mvn spring-boot:run`）。启动成功后访问 `http://localhost:8088` 打开测试页面。运行前需保证 Nacos / Redis / Milvus / PostgreSQL 就绪，并在 Nacos 中配置好 `excel-backend.yaml` 与环境变量（`OPENAI_API_KEY`、`RERANK_API_KEY`、`DB_URL` / `DB_USERNAME` / `DB_PASSWORD` 等）。
 
 独立测试：运行 `src/main/java/com/toolkit/excel/test/` 下的 main 方法，输出文件到 `D:/excel-output/`。
 
@@ -922,15 +959,15 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/rag-eval.ps1 -BaseUrl http
 ### 已知限制
 
 - **MCP 暂跳过**：当前 Nacos 2.2.0 服务端不支持 MCP Registry，未接入 MCP；阶段四清单对应项保持未完成。
-- **护栏覆盖范围有限**：AOP 仅拦截旧单轮 `/api/chat/ask` 与 `/api/rag/query`；不覆盖流式 `/api/chat/stream`、`/api/chat/session/*`、结构化、工具、Advisor、编排，也不覆盖版本化 `/api/rag/versions/*`。回答缓存为**精确匹配**，不做语义缓存。
+- **护栏覆盖范围有限**：AOP 仅拦截旧单轮 `/api/chat/ask` 与 `/api/rag/query`；不覆盖流式 `/api/chat/stream`、`/api/chat/session/*`、结构化、工具、Advisor、编排、版本化 `/api/rag/versions/*`，也不覆盖新增的 `/api/rag/ingest/async`、`/api/rag/jobs*`、`/api/rag/query/trace`、`/api/rag/eval/judge`、`/api/rag/feedback*`。回答缓存为**精确匹配**，不做语义缓存；`/api/rag/query` 命中缓存时直接返回缓存响应，不会重新执行多轮记忆写入。
 - **旧 RAG 查询不按版本过滤**：`/api/rag/query` 全库检索；需要版本隔离必须使用 `/api/rag/versions/*`。版本化查询在 Milvus 的 `filterExpression` 之外还有代码层二次过滤。
 - **前端演示登录非真实鉴权**：`Login.vue` 校验写死演示账号（账号密码见登录页提示）并只写 `localStorage.isLoggedIn`，后端接口无鉴权；所有 AI 控制器仍使用 `@CrossOrigin(origins = "*")`。
 - **数据查询页后端未实现**：`/agent/query` 调用 `POST /api/agent/query`，后端暂无对应控制器，页面会提示 404。
 - **内存限流与指标为单实例**：`ChatRateLimitFilter` 为内存滑动窗口（按 IP，默认 20 次/分钟，重启清零；直连后端时 `X-Forwarded-For` 可伪造）；`AiMetricsTracker`、`TokenUsageTracker` 为内存累计，重启清零，未接入 Micrometer/Prometheus。
 - **安全检测为规则版**：Prompt 注入检测基于正则，可能漏检变体；无输出侧护栏（仅日志脱敏）；上传文件未做魔数/内容类型校验；流式请求命中注入时在建立 SSE 流前直接拒绝，缺少流内友好提示；工具审计仅日志 + 内存指标，无持久化查询与敏感工具审批。
-- **RAG 演示级实现**：注册表扫描使用 Redis `KEYS`（大数据量应改 `SCAN` 或落库）；`ingest/delete` 的 `synchronized` 仅保证单实例互斥；切片暂无重叠窗口；版本注册表、旧注册表均无 TTL；`/api/rag/topK`、`count` 等有上限收敛；`app.rag.rerank-top-k` 预留但当前最终条数由 `topK`/`app.rag.top-k` 决定；rerank 远程接口不可用时回退本地打分。
-- **评测覆盖有限**：RAG 评测集仅 16 例、以单文档 md（`BASICS_KNOWLEDGE.md`）为主，未覆盖 PDF/Word 解析、工具调用、Advisor、编排与版本化链路，无 LLM-as-judge 与 CI 回归；0.4/0.5 基线为 rerank 与查询改写接入前的历史结果。
-- **数据库/多实例部署**：当前未引入业务数据库与分布式锁，多实例部署时需处理 `synchronized`、内存限流与内存指标的共享问题。
+- **RAG 演示级实现**：切片暂无重叠窗口；旧版入库使用 Redisson 分布式锁，但版本化 `ingestVersioned`/`deleteVersionedDocument` 与旧 `deleteDocument` 仍依赖 `synchronized`（仅单实例互斥）；`app.rag.rerank-top-k` 预留但当前最终条数由 `topK`/`app.rag.top-k` 决定；rerank 远程接口不可用时回退本地打分；异步任务由线程池执行，未接入死信/自动重试队列；多轮 RAG 记忆写入失败仅记录 warn，不阻断回答。
+- **评测覆盖有限**：RAG 评测集仅 16 例、以单文档 md（`BASICS_KNOWLEDGE.md`）为主，未覆盖 PDF/Word 解析、工具调用、Advisor、编排与版本化链路；已提供在线 `/api/rag/eval/judge` 与 `/api/rag/feedback*` 收集能力，但尚无离线批量 LLM-as-Judge 脚本与 CI 回归；0.4/0.5 基线为 rerank 与查询改写接入前的历史结果。
+- **数据库/多实例部署**：已引入 PostgreSQL 事实源 + Flyway 迁移与 Redisson 分布式锁（旧版/异步入库），但版本化入库/删除与旧删除仍依赖 `synchronized`；`ChatRateLimitFilter` 内存限流、`AiMetricsTracker` / `TokenUsageTracker` 内存指标仍为单实例；启动依赖可用的 PostgreSQL（默认 `127.0.0.1:5430`）并自动执行迁移。
 - **前端接口配置存在历史差异**：`src/config/index.js` 中个别导出端点（如 `/api/export/basic/annotated`）与后端命名（`/only-annotated`）不一致，使用前请以实际接口为准。
 
 ### 后续计划
@@ -939,8 +976,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/rag-eval.ps1 -BaseUrl http
 2. 扩展护栏覆盖到流式、多轮会话、版本化 RAG，并引入语义缓存与更细粒度的用户配额。
 3. 引入 Micrometer + Prometheus 指标与持久化审计日志；为限流增加网关/Redis 分布式实现。
 4. 接入真实登录鉴权与网关鉴权、收紧 CORS、增加用户会话归属校验；补充输出护栏与上传文件内容校验。
-5. 扩充评测集（PDF/Word、工具调用、Advisor、编排、版本化 RAG）并接入 LLM-as-judge 与 CI 回归。
-6. RAG 注册表改用数据库/`SCAN`，支持重叠切片与批量文档管理；按实测效果评估 rerank 与阈值默认值。
+5. 扩充评测集（PDF/Word、工具调用、Advisor、编排、版本化 RAG），将 `/api/rag/eval/judge` 接入离线批量评测与 CI 回归。
+6. 清理历史 Redis 注册表兼容代码；版本化入库/删除接入分布式锁；支持重叠切片与批量文档管理；按实测效果评估 rerank 与阈值默认值。
 
 ---
 
@@ -948,8 +985,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/rag-eval.ps1 -BaseUrl http
 
 | 文档 | 说明 |
 | --- | --- |
+| [docs/API.md](docs/API.md) | RAG 新增接口文档（异步入库/任务、多轮 RAG、Trace、LLM-as-Judge、反馈与 Bad Case），含请求/返回字段与示例 |
 | [LEARNING.md](LEARNING.md) | Spring AI 学习清单（已完成/待办）与各阶段实现、验证、评测记录 |
 | [BASICS_KNOWLEDGE.md](BASICS_KNOWLEDGE.md) | 阶段一基础知识总结（部分类路径为重构前路径，实际以当前源码为准） |
+| [INTERVIEW_QA.md](INTERVIEW_QA.md) | Spring AI 多轮对话与会话记忆面试题（含参考答案） |
 | [DEPLOY.md](DEPLOY.md) | 后端 Docker 发布步骤、JVM 线上诊断与注意事项 |
 | [libs/README.md](libs/README.md) | `allbs-excel:3.3.1-SB3`（Jakarta / Boot 3 适配版）说明与重新构建方法 |
 | [../sqlbot/README.md](../sqlbot/README.md) | 前端项目 README（技术栈、页面路由、目录结构、API 模块、部署与测试入口） |
