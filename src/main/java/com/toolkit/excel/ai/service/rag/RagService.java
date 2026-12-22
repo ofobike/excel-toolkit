@@ -1,6 +1,7 @@
 package com.toolkit.excel.ai.service.rag;
 
 import com.toolkit.excel.ai.config.AiChatProperties;
+import com.toolkit.excel.repository.RagMetadataRepository;
 import com.toolkit.excel.ai.security.PromptSecurityGuard;
 import com.toolkit.excel.ai.config.RagProperties;
 import com.toolkit.excel.ai.security.SensitiveDataMasker;
@@ -76,6 +77,7 @@ public class RagService {
     private final AiMetricsTracker metricsTracker;
     private final PromptSecurityGuard promptSecurityGuard;
     private final RerankService rerankService;
+    private final RagMetadataRepository ragMetadataRepository;
     public RagService(VectorStore vectorStore,
                       ChatClient chatClient,
                       RagProperties properties,
@@ -85,7 +87,8 @@ public class RagService {
                       TokenUsageTracker usageTracker,
                       AiMetricsTracker metricsTracker,
                       PromptSecurityGuard promptSecurityGuard,
-                      RerankService rerankService
+                      RerankService rerankService,
+                      RagMetadataRepository ragMetadataRepository
                       ) {
         this.vectorStore = vectorStore;
         this.chatClient = chatClient;
@@ -97,6 +100,7 @@ public class RagService {
         this.metricsTracker = metricsTracker;
         this.promptSecurityGuard = promptSecurityGuard;
         this.rerankService = rerankService;
+        this.ragMetadataRepository = ragMetadataRepository;
     }
 
     /** 文档注册表记录：某个 title 当前对应的内容哈希和所有 chunk ID */
@@ -108,27 +112,37 @@ public class RagService {
     }
 
     /**
-     * 幂等入库：
+     * 幂等入库（PostgreSQL 事实源 + Milvus 向量）：
      * 1. 标题相同且内容哈希相同 → 跳过
-     * 2. 标题相同但内容变了 → 删除旧 chunk → 写入新 chunk
+     * 2. 标题相同但内容变了 → 先写新版本向量与元数据 → 原子切换版本 → 再删旧版本向量
      * 3. 新文档 → 写入
      */
     public synchronized RagIngestResponse ingest(String title, String content) {
+        String tenantId = "default";
+        String kbId = "default";
         String safeTitle = StringUtils.hasText(title) ? title.trim() : "未命名文档";
         String contentHash = sha256(content);
-        String registryKey = REGISTRY_KEY_PREFIX + sha256(safeTitle);
-        DocRecord existing = readRecord(registryKey);
+        String idempotencyKey = sha256(tenantId + ":" + kbId + ":" + safeTitle + ":" + contentHash);
 
-        // 1. 内容没变 → 跳过
-        if (existing != null && contentHash.equals(existing.contentHash())) {
-            int count = existing.chunkIds() == null ? 0 : existing.chunkIds().size();
-            log.info("[RAG_INGEST] title={} 内容未变化，跳过入库 chunks={}", safeTitle, count);
+        // 1. 查询 PostgreSQL 当前生效版本，同标题且内容未变化则直接跳过
+        var existingOpt = ragMetadataRepository.findActiveVersion(tenantId, kbId, safeTitle);
+        if (existingOpt.isPresent() && contentHash.equals(existingOpt.get().contentHash())) {
+            int count = existingOpt.get().chunkIds() == null ? 0 : existingOpt.get().chunkIds().size();
+            log.info("[RAG_INGEST] title={} 内容未变化（PostgreSQL 命中），跳过入库 chunks={}", safeTitle, count);
             return new RagIngestResponse(safeTitle, count, true);
+        }
+
+        // 1.1 按内容哈希查重：防止“不同文件名但内容完全相同”的文档重复入库
+        var duplicateOpt = ragMetadataRepository.findActiveByContentHash(tenantId, kbId, contentHash);
+        if (duplicateOpt.isPresent()) {
+            RagDocumentInfo dup = duplicateOpt.get();
+            log.info("[RAG_INGEST] 发现相同内容文档，跳过重复入库 newTitle={} existingTitle={} hash={}",
+                    safeTitle, dup.title(), contentHash);
+            return new RagIngestResponse(dup.title(), dup.chunks(), true);
         }
 
         // 2. 切片（Markdown 一级/二级标题分段 + 去目录 + 段内 Token 切分）
         List<Document> docsWithIds = buildChunkDocuments(safeTitle, content);
-        List<String> newChunkIds = docsWithIds.stream().map(Document::getId).toList();
 
         // 2.1 输出切片统计，方便评估 chunk 大小是否合理
         int totalChars = docsWithIds.stream()
@@ -144,28 +158,41 @@ public class RagService {
         log.info("[RAG_CHUNK] title={} chunks={} avgChars={} minChars={} maxChars={}",
                 safeTitle, docsWithIds.size(), avgChars, minChars, maxChars);
 
-        // 3. 旧文档存在 → 先删旧向量
-        if (existing != null && existing.chunkIds() != null && !existing.chunkIds().isEmpty()) {
-            vectorStore.delete(existing.chunkIds());
-            log.info("[RAG_INGEST] title={} 已删除旧向量 chunks={}",
-                    safeTitle, existing.chunkIds().size());
+        // 3. 在 PostgreSQL 创建文档、新版本与 PENDING 任务
+        Long documentId = ragMetadataRepository.getOrCreateDocument(tenantId, kbId, safeTitle);
+        Long versionId = ragMetadataRepository.createVersion(documentId, contentHash, docsWithIds.size());
+        ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "PENDING", null);
+
+        try {
+            // 4. 先保存切片元数据并分批写入新版本向量（先写新，不覆盖旧）
+            ragMetadataRepository.saveChunks(versionId, docsWithIds);
+            int batchSize = Math.max(1, properties.getEmbeddingBatchSize());
+            for (int i = 0; i < docsWithIds.size(); i += batchSize) {
+                int end = Math.min(i + batchSize, docsWithIds.size());
+                vectorStore.add(docsWithIds.subList(i, end));
+                log.info("[RAG_INGEST] title={} versionId={} 写入向量 batch {}-{}/{}",
+                        safeTitle, versionId, i + 1, end, docsWithIds.size());
+            }
+
+            // 5. 原子激活新版本，并标记任务 READY
+            ragMetadataRepository.activateVersion(documentId, versionId);
+            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "READY", null);
+
+            // 6. 新版本激活成功后，再清理旧版本向量（防止中途失败丢数据）
+            if (existingOpt.isPresent() && existingOpt.get().chunkIds() != null && !existingOpt.get().chunkIds().isEmpty()) {
+                vectorStore.delete(existingOpt.get().chunkIds());
+                log.info("[RAG_INGEST] title={} 已清理旧版本向量 oldVersionId={} chunks={}",
+                        safeTitle, existingOpt.get().versionId(), existingOpt.get().chunkIds().size());
+            }
+
+            log.info("[RAG_INGEST] title={} documentId={} versionId={} chunks={} skipped=false",
+                    safeTitle, documentId, versionId, docsWithIds.size());
+            return new RagIngestResponse(safeTitle, docsWithIds.size(), false);
+        } catch (Exception e) {
+            ragMetadataRepository.recordJob(tenantId, kbId, documentId, versionId, idempotencyKey, "FAILED", e.getMessage());
+            log.error("[RAG_INGEST] 入库失败 title={} versionId={} error={}", safeTitle, versionId, e.getMessage(), e);
+            throw e;
         }
-
-        // 4. 分批写入新向量：平台 embedding 接口单次最多 20 条
-        int batchSize = Math.max(1, properties.getEmbeddingBatchSize());
-        for (int i = 0; i < docsWithIds.size(); i += batchSize) {
-            int end = Math.min(i + batchSize, docsWithIds.size());
-            vectorStore.add(docsWithIds.subList(i, end));
-            log.info("[RAG_INGEST] title={} 写入向量 batch {}-{}/{}",
-                    safeTitle, i + 1, end, docsWithIds.size());
-        }
-
-        // 5. 更新注册表
-        saveRecord(registryKey, new DocRecord(safeTitle, contentHash, newChunkIds));
-
-        log.info("[RAG_INGEST] title={} chunks={} skipped=false",
-                safeTitle, docsWithIds.size());
-        return new RagIngestResponse(safeTitle, docsWithIds.size(), false);
     }
 
     /**
@@ -574,27 +601,11 @@ public class RagService {
     // ==================== 文档管理 ====================
 
     /**
-     * 查询当前知识库里的所有文档（扫描 Redis 注册表）
-     * 注意：keys 命令适合演示/少量文档；生产环境建议用 SCAN 或数据库存注册表
+     * 查询当前知识库里的所有文档（从 PostgreSQL 事实源读取，返回结构保持不变）
      */
     public List<RagDocumentInfo> listDocuments() {
-        Set<String> keys = redisTemplate.keys(REGISTRY_KEY_PREFIX + "*");
-        if (keys == null || keys.isEmpty()) {
-            return List.of();
-        }
-
-        List<RagDocumentInfo> documents = new ArrayList<>();
-        for (String key : keys) {
-            DocRecord record = readRecord(key);
-            if (record == null || !StringUtils.hasText(record.title())) {
-                continue;
-            }
-            int chunks = record.chunkIds() == null ? 0 : record.chunkIds().size();
-            documents.add(new RagDocumentInfo(record.title(), record.contentHash(), chunks));
-        }
-
-        documents.sort(Comparator.comparing(RagDocumentInfo::title));
-        log.info("[RAG_LIST] documents={}", documents.size());
+        List<RagDocumentInfo> documents = ragMetadataRepository.listActiveDocuments("default", "default");
+        log.info("[RAG_LIST] source=postgresql documents={}", documents.size());
         return documents;
     }
 
@@ -726,21 +737,30 @@ public class RagService {
             throw new IllegalArgumentException("content 长度不能超过 " + VERSION_MAX_CONTENT_LENGTH);
         }
 
+        String tenantId = "default";
         String contentHash = sha256(content);
-        String registryKey = versionRegistryKey(safeTitle, safeVersion);
-        VersionedDocRecord existing = readVersionedRecord(registryKey);
+        String idempotencyKey = sha256(tenantId + ":" + safeVersion + ":" + safeTitle + ":" + contentHash);
 
-        // 1. 同 title + version 且内容哈希没变 → 幂等跳过
-        if (existing != null && contentHash.equals(existing.contentHash())) {
-            int count = existing.chunkIds() == null ? 0 : existing.chunkIds().size();
-            log.info("[RAG_VERSION_INGEST] title={} version={} 内容未变化，跳过入库 chunks={}",
+        // 1. 查询 PostgreSQL 当前版本，同 title + version 且内容哈希没变 → 幂等跳过
+        var existingOpt = ragMetadataRepository.findActiveVersion(tenantId, safeVersion, safeTitle);
+        if (existingOpt.isPresent() && contentHash.equals(existingOpt.get().contentHash())) {
+            int count = existingOpt.get().chunkIds() == null ? 0 : existingOpt.get().chunkIds().size();
+            log.info("[RAG_VERSION_INGEST] title={} version={} 内容未变化（PostgreSQL 命中），跳过入库 chunks={}",
                     safeTitle, safeVersion, count);
             return new RagVersionIngestResponse(safeTitle, safeVersion, count, true);
         }
 
+        // 1.1 同版本下按内容哈希查重（防止改名重复入库）
+        var dupOpt = ragMetadataRepository.findActiveByContentHash(tenantId, safeVersion, contentHash);
+        if (dupOpt.isPresent()) {
+            RagDocumentInfo dup = dupOpt.get();
+            log.info("[RAG_VERSION_INGEST] 同版本发现相同内容文档，跳过重复入库 newTitle={} existingTitle={} version={}",
+                    safeTitle, dup.title(), safeVersion);
+            return new RagVersionIngestResponse(dup.title(), safeVersion, dup.chunks(), true);
+        }
+
         // 2. 切片（Markdown 一级/二级标题分段 + 去目录 + 段内 Token 切分，metadata 带版本）
         List<Document> docsWithIds = buildVersionedChunkDocuments(safeTitle, safeVersion, content);
-        List<String> newChunkIds = docsWithIds.stream().map(Document::getId).toList();
 
         // 2.1 输出切片统计，方便评估 chunk 大小是否合理
         int totalChars = docsWithIds.stream()
@@ -756,29 +776,39 @@ public class RagService {
         log.info("[RAG_VERSION_CHUNK] title={} version={} chunks={} avgChars={} minChars={} maxChars={}",
                 safeTitle, safeVersion, docsWithIds.size(), avgChars, minChars, maxChars);
 
-        // 3. 同版本旧文档存在 → 先删旧向量，避免残留与重复
-        if (existing != null && existing.chunkIds() != null && !existing.chunkIds().isEmpty()) {
-            vectorStore.delete(existing.chunkIds());
-            log.info("[RAG_VERSION_INGEST] title={} version={} 已删除同版本旧向量 chunks={}",
-                    safeTitle, safeVersion, existing.chunkIds().size());
+        // 3. 在 PostgreSQL 创建文档、新版本与 PENDING 任务
+        Long documentId = ragMetadataRepository.getOrCreateDocument(tenantId, safeVersion, safeTitle);
+        Long versionId = ragMetadataRepository.createVersion(documentId, contentHash, docsWithIds.size());
+        ragMetadataRepository.recordJob(tenantId, safeVersion, documentId, versionId, idempotencyKey, "PENDING", null);
+
+        try {
+            // 4. 先保存切片元数据并分批写入新版本向量
+            ragMetadataRepository.saveChunks(versionId, docsWithIds);
+            int batchSize = Math.max(1, properties.getEmbeddingBatchSize());
+            for (int i = 0; i < docsWithIds.size(); i += batchSize) {
+                int end = Math.min(i + batchSize, docsWithIds.size());
+                vectorStore.add(docsWithIds.subList(i, end));
+                log.info("[RAG_VERSION_INGEST] title={} version={} 写入向量 batch {}-{}/{}",
+                        safeTitle, safeVersion, i + 1, end, docsWithIds.size());
+            }
+
+            // 5. 原子激活新版本并标记任务 READY
+            ragMetadataRepository.activateVersion(documentId, versionId);
+            ragMetadataRepository.recordJob(tenantId, safeVersion, documentId, versionId, idempotencyKey, "READY", null);
+
+            // 6. 新版本激活成功后，再清理同版本旧向量
+            if (existingOpt.isPresent() && existingOpt.get().chunkIds() != null && !existingOpt.get().chunkIds().isEmpty()) {
+                vectorStore.delete(existingOpt.get().chunkIds());
+                log.info("[RAG_VERSION_INGEST] title={} version={} 已清理旧向量 chunks={}",
+                        safeTitle, safeVersion, existingOpt.get().chunkIds().size());
+            }
+
+            return new RagVersionIngestResponse(safeTitle, safeVersion, docsWithIds.size(), false);
+        } catch (Exception e) {
+            ragMetadataRepository.recordJob(tenantId, safeVersion, documentId, versionId, idempotencyKey, "FAILED", e.getMessage());
+            log.error("[RAG_VERSION_INGEST] 入库失败 title={} version={} error={}", safeTitle, safeVersion, e.getMessage(), e);
+            throw e;
         }
-
-        // 4. 分批写入新向量：平台 embedding 接口单次最多 20 条
-        int batchSize = Math.max(1, properties.getEmbeddingBatchSize());
-        for (int i = 0; i < docsWithIds.size(); i += batchSize) {
-            int end = Math.min(i + batchSize, docsWithIds.size());
-            vectorStore.add(docsWithIds.subList(i, end));
-            log.info("[RAG_VERSION_INGEST] title={} version={} 写入向量 batch {}-{}/{}",
-                    safeTitle, safeVersion, i + 1, end, docsWithIds.size());
-        }
-
-        // 5. 更新版本化注册表
-        saveVersionedRecord(registryKey,
-                new VersionedDocRecord(safeTitle, safeVersion, contentHash, newChunkIds));
-
-        log.info("[RAG_VERSION_INGEST] title={} version={} chunks={} skipped=false",
-                safeTitle, safeVersion, docsWithIds.size());
-        return new RagVersionIngestResponse(safeTitle, safeVersion, docsWithIds.size(), false);
     }
 
     /**
@@ -952,37 +982,21 @@ public class RagService {
     }
 
     /**
-     * 版本化文档列表：只扫描 rag:vdoc:* 注册表（不会混入旧的 rag:doc:* 文档）。
+     * 版本化文档列表：从 PostgreSQL 读取（不再扫描 Redis rag:vdoc:*）。
      * version 可选：传入时只返回该版本；结果先按 title 再按 version 排序。
      */
     public List<RagVersionDocumentInfo> listVersionedDocuments(String version) {
         String versionFilter = StringUtils.hasText(version) ? normalizeVersionValue(version) : null;
         String versionLabel = versionFilter == null ? "ALL" : versionFilter;
 
-        Set<String> keys = redisTemplate.keys(VERSION_REGISTRY_KEY_PREFIX + "*");
-        if (keys == null || keys.isEmpty()) {
-            log.info("[RAG_VERSION_LIST] version={} documents=0", versionLabel);
-            return List.of();
+        List<RagVersionDocumentInfo> documents = ragMetadataRepository.listVersionedDocuments("default");
+        if (versionFilter != null) {
+            documents = documents.stream()
+                    .filter(d -> versionFilter.equals(d.version()))
+                    .toList();
         }
 
-        List<RagVersionDocumentInfo> documents = new ArrayList<>();
-        for (String key : keys) {
-            VersionedDocRecord record = readVersionedRecord(key);
-            if (record == null || !StringUtils.hasText(record.title())
-                    || !StringUtils.hasText(record.version())) {
-                continue;
-            }
-            if (versionFilter != null && !versionFilter.equals(record.version())) {
-                continue;
-            }
-            int chunks = record.chunkIds() == null ? 0 : record.chunkIds().size();
-            documents.add(new RagVersionDocumentInfo(
-                    record.title(), record.version(), record.contentHash(), chunks));
-        }
-
-        documents.sort(Comparator.comparing(RagVersionDocumentInfo::title)
-                .thenComparing(RagVersionDocumentInfo::version));
-        log.info("[RAG_VERSION_LIST] version={} documents={}", versionLabel, documents.size());
+        log.info("[RAG_VERSION_LIST] source=postgresql version={} documents={}", versionLabel, documents.size());
         return documents;
     }
 

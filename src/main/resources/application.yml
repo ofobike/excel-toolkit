@@ -16,3 +16,13 @@ spring:
   config:
     import:
       - nacos:excel-backend.yaml           # 启动时从 Nacos 拉取该配置，模拟线上配置中心
+  datasource:
+    # 宿主机直连默认走 127.0.0.1:5430；Docker 容器内通过环境变量 DB_URL=jdbc:postgresql://postgre:5432/excel_toolkit 覆盖
+    url: ${DB_URL:jdbc:postgresql://127.0.0.1:5430/excel_toolkit}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+    driver-class-name: org.postgresql.Driver
+  flyway:
+    enabled: true                          # 启动时自动执行数据库版本迁移
+    baseline-on-migrate: true              # 兼容已有老库，自动打基线标记
+    locations: classpath:db/migration      # SQL 迁移脚本目录
