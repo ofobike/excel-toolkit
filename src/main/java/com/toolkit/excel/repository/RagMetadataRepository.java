@@ -298,7 +298,8 @@ public class RagMetadataRepository {
      */
     public Long getOrCreateDocument(String tenantId, String kbId, String title) {
         List<Long> ids = jdbcTemplate.queryForList(
-                "SELECT id FROM kb_document WHERE tenant_id = ? AND kb_id = ? AND title = ? LIMIT 1",
+                "SELECT id FROM kb_document WHERE tenant_id = ? AND kb_id = ? AND title = ? "
+                        + "ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, id LIMIT 1",
                 Long.class, tenantId, kbId, title);
         if (!ids.isEmpty()) {
             return ids.get(0);
@@ -389,7 +390,7 @@ public class RagMetadataRepository {
                 "UPDATE kb_document_version SET status = 'READY', ready_at = CURRENT_TIMESTAMP WHERE id = ?",
                 versionId);
         jdbcTemplate.update(
-                "UPDATE kb_document SET current_version_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                "UPDATE kb_document SET status = 'ACTIVE', current_version_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                 versionId, documentId);
         log.info("[RAG_DB] 激活新版本成功 documentId={} currentVersionId={}", documentId, versionId);
     }
