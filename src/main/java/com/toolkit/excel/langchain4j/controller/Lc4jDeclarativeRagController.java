@@ -28,10 +28,12 @@ public class Lc4jDeclarativeRagController {
 
     @PostMapping("/query")
     public ApiResponse<Lc4jRagQueryResponse> query(@Valid @RequestBody Lc4jRagQueryRequest request) {
-        log.info("[LC4J_RAG_DECLARATIVE_API] query question={} version={} topK={} minScore={}",
-                abbreviate(request.question(), 100), request.version(), request.topK(), request.minScore());
+        log.info("[LC4J_RAG_DECLARATIVE_API] query question={} version={} topK={} minScore={} conversationId={}",
+                abbreviate(request.question(), 100), request.version(), request.topK(), request.minScore(),
+                request.conversationId());
         return ApiResponse.ok(declarativeRagService.query(
-                request.question(), request.version(), request.topK(), request.minScore()));
+                request.question(), request.version(), request.topK(), request.minScore(),
+                request.conversationId()));
     }
 
     private String abbreviate(String text, int maxLen) {

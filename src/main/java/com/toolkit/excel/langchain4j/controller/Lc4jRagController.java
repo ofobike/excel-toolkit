@@ -96,10 +96,12 @@ public class Lc4jRagController {
     /** 在线检索问答 */
     @PostMapping("/query")
     public ApiResponse<Lc4jRagQueryResponse> query(@Valid @RequestBody Lc4jRagQueryRequest request) {
-        log.info("[LC4J_RAG_API] query question={} version={} topK={} minScore={}",
-                abbreviate(request.question(), 100), request.version(), request.topK(), request.minScore());
+        log.info("[LC4J_RAG_API] query question={} version={} topK={} minScore={} conversationId={}",
+                abbreviate(request.question(), 100), request.version(), request.topK(), request.minScore(),
+                request.conversationId());
         return ApiResponse.ok(queryService.query(
-                request.question(), request.version(), request.topK(), request.minScore()));
+                request.question(), request.version(), request.topK(), request.minScore(),
+                request.conversationId()));
     }
 
     /** 文档列表：只返回 ACTIVE 文档下的 READY 版本；version 可选 */
