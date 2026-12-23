@@ -39,6 +39,18 @@ public class Lc4jRagProperties {
     /** 第一道闸：粗筛候选数量 */
     private int candidateTopK = 20;
 
+    /** 是否开启混合检索：向量 + PostgreSQL 关键词 */
+    private boolean hybridEnabled = true;
+
+    /** 关键词检索候选数量 */
+    private int keywordTopK = 20;
+
+    /** 融合权重：向量分权重 */
+    private double vectorWeight = 0.7;
+
+    /** 融合权重：关键词分权重 */
+    private double keywordWeight = 0.3;
+
     /** 第二道闸：rerank 开关 */
     private boolean rerankEnabled = false;
 

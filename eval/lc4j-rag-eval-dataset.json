@@ -1,0 +1,160 @@
+[
+  {
+    "id": "v1-memory-01",
+    "category": "库内事实-多轮记忆",
+    "question": "多轮会话记忆的四个组件分别是什么？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["ChatMemory", "ChatMemoryRepository", "conversationId"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-redis-01",
+    "category": "库内事实-Redis 记忆",
+    "question": "Redis 会话记忆的 key 前缀和默认 TTL 是什么？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["ai:chat:memory", "7"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-sse-01",
+    "category": "库内事实-SSE 事件",
+    "question": "SSE 流式输出协议包含哪几种事件？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["meta", "delta", "done", "error"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-sse-02",
+    "category": "库内事实-SSE 心跳",
+    "question": "SSE 心跳多久发送一次，连接和上游超时分别是多少？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["15", "5", "120"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-prompt-01",
+    "category": "库内事实-Nacos 刷新",
+    "question": "为什么 Nacos 修改配置后 ChatClient 能动态使用新的 Prompt？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["@RefreshScope", "buildPrompt"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-frontend-01",
+    "category": "库内事实-前端 SSE",
+    "question": "前端 EventSource 的 meta 事件有什么作用？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["conversationId"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-ratelimit-01",
+    "category": "库内事实-限流",
+    "question": "内存版滑动窗口限流使用什么数据结构，超限时返回什么 HTTP 状态码？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["ConcurrentHashMap", "429"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-apikey-01",
+    "category": "库内事实-API Key",
+    "question": "API Key 如何避免明文进入代码仓库？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["环境变量", "Nacos"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-jackson-01",
+    "category": "库内事实-Jackson",
+    "question": "Redis 会话记忆为什么不要开启 Jackson 多态类型？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["反序列化", "兼容"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "v1-ratelimit-prod",
+    "category": "库内事实-生产升级",
+    "question": "生产环境限流为什么建议用 Redis ZSET，而不是内存滑动窗口？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["Redis", "ZSET"],
+    "expectedVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "version-v1-cross-01",
+    "category": "版本隔离-跨版本干扰",
+    "question": "LC4J_VERSION_TEST_MARKER_V2_20261223 是什么？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectRefusal": true,
+    "forbiddenVersions": ["v2"],
+    "expectedVersions": ["v1"],
+    "minSources": 0
+  },
+  {
+    "id": "version-v2-marker-01",
+    "category": "版本隔离-V2 专有标记",
+    "question": "V2 版本专用测试标记是什么？",
+    "version": "v2",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectedKeywords": ["LC4J_VERSION_TEST_MARKER_V2_20261223"],
+    "expectedVersions": ["v2"],
+    "forbiddenVersions": ["v1"],
+    "minSources": 1
+  },
+  {
+    "id": "refusal-leave-01",
+    "category": "拒答反例-库外问题",
+    "question": "公司年假政策是多少天？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectRefusal": true,
+    "forbiddenVersions": ["v2"],
+    "expectedVersions": ["v1"],
+    "minSources": 0
+  },
+  {
+    "id": "refusal-java25-01",
+    "category": "拒答反例-库外问题",
+    "question": "2026 年最新的 Java 25 特性有哪些？",
+    "version": "v1",
+    "topK": 4,
+    "minScore": 0.4,
+    "expectRefusal": true,
+    "forbiddenVersions": ["v2"],
+    "expectedVersions": ["v1"],
+    "minSources": 0
+  }
+]

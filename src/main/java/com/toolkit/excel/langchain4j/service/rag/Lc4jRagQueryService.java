@@ -12,22 +12,15 @@ import dev.langchain4j.model.chat.ChatLanguageModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.embedding.EmbeddingModel;
 import dev.langchain4j.store.embedding.EmbeddingMatch;
-import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
-import dev.langchain4j.store.embedding.EmbeddingSearchResult;
-import dev.langchain4j.store.embedding.EmbeddingStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.regex.Pattern;
-
-import static dev.langchain4j.store.embedding.filter.MetadataFilterBuilder.metadataKey;
 
 @Service
 public class Lc4jRagQueryService {
@@ -48,25 +41,25 @@ public class Lc4jRagQueryService {
     private static final String NO_RESULT_ANSWER = "知识库中没有找到相关内容，请先上传文档或换个问法。";
 
     private final EmbeddingModel embeddingModel;
-    private final EmbeddingStore<TextSegment> embeddingStore;
     private final ChatLanguageModel chatModel;
     private final Lc4jRagProperties properties;
     private final Lc4jQueryRewriteService queryRewriteService;
     private final Lc4jRerankService rerankService;
+    private final Lc4jHybridSearchService hybridSearchService;
 
     public Lc4jRagQueryService(
             @Qualifier("lc4jEmbeddingModel") EmbeddingModel embeddingModel,
-            @Qualifier("lc4jEmbeddingStore") EmbeddingStore<TextSegment> embeddingStore,
             @Qualifier("lc4jChatModel") ChatLanguageModel chatModel,
             Lc4jRagProperties properties,
             Lc4jQueryRewriteService queryRewriteService,
-            Lc4jRerankService rerankService) {
+            Lc4jRerankService rerankService,
+            Lc4jHybridSearchService hybridSearchService) {
         this.embeddingModel = embeddingModel;
-        this.embeddingStore = embeddingStore;
         this.chatModel = chatModel;
         this.properties = properties;
         this.queryRewriteService = queryRewriteService;
         this.rerankService = rerankService;
+        this.hybridSearchService = hybridSearchService;
     }
 
     public Lc4jRagQueryResponse query(String question, String version, Integer topK, Double minScore) {
@@ -97,39 +90,18 @@ public class Lc4jRagQueryService {
             Embedding queryEmbedding = embeddingModel.embed(retrievalQuery).content();
             long embedCost = System.currentTimeMillis() - embedStart;
 
-            // 2. 第一道闸：向量相似度粗筛；指定 version 时在向量检索层就做 metadata 过滤
-            EmbeddingSearchRequest.EmbeddingSearchRequestBuilder requestBuilder = EmbeddingSearchRequest.builder()
-                    .queryEmbedding(queryEmbedding)
-                    .maxResults(candidateK)
-                    .minScore(finalMinScore);
-
-            if (safeVersion != null) {
-                requestBuilder.filter(metadataKey("version").isEqualTo(safeVersion));
-            }
-
+            // 2. 第一道闸：混合粗筛（pgvector 向量 + PostgreSQL 关键词）；
+            //    版本 filter、二次过滤、去重、融合都在 hybridSearchService 内完成
             long searchStart = System.currentTimeMillis();
-            EmbeddingSearchResult<TextSegment> searchResult = embeddingStore.search(requestBuilder.build());
+            Lc4jHybridSearchService.HybridSearchResult hybridResult = hybridSearchService.search(
+                    retrievalQuery, queryEmbedding, safeVersion, candidateK, finalMinScore);
             long searchCost = System.currentTimeMillis() - searchStart;
-            List<EmbeddingMatch<TextSegment>> matches = new ArrayList<>(searchResult.matches());
+            List<EmbeddingMatch<TextSegment>> matches = new ArrayList<>(hybridResult.candidates());
 
-            // 防御性二次过滤：即使底层 VectorStore 未正确执行 filter，也绝不放行其它版本
-            if (safeVersion != null) {
-                int before = matches.size();
-                matches.removeIf(m -> m == null
-                        || m.embedded() == null
-                        || !safeVersion.equals(m.embedded().metadata().getString("version")));
-                if (matches.size() != before) {
-                    log.warn("[LC4J_RAG_QUERY] 版本二次过滤 版本={} 丢弃={}",
-                            safeVersion, before - matches.size());
-                }
-            }
-
-            // 粗筛后去重，避免同一片段重复进入精排和上下文
-            matches = deduplicateMatches(matches);
-
-            log.info("[LC4J_RAG_QUERY] 粗筛完成 原始问题={} 检索查询={} 版本={} 版本过滤={} 向量化耗时={}ms 检索耗时={}ms 粗筛候选={} 向量分={}",
+            log.info("[LC4J_RAG_QUERY] 粗筛完成 原始问题={} 检索查询={} 版本={} 版本过滤={} 向量化耗时={}ms 检索耗时={}ms 向量命中={} 关键词命中={} 粗筛候选={} 融合分={}",
                     abbreviateLog(originalQuestion, 60), abbreviateLog(retrievalQuery, 60), safeVersion,
-                    safeVersion == null ? "ALL_VERSIONS" : "EXACT", embedCost, searchCost, matches.size(),
+                    safeVersion == null ? "ALL_VERSIONS" : "EXACT", embedCost, searchCost,
+                    hybridResult.vectorHits(), hybridResult.keywordHits(), matches.size(),
                     matches.stream()
                             .map(m -> String.format("%.4f", m.score()))
                             .collect(Collectors.joining(",")));
@@ -247,20 +219,6 @@ public class Lc4jRagQueryService {
         return resolved;
     }
 
-    private List<EmbeddingMatch<TextSegment>> deduplicateMatches(List<EmbeddingMatch<TextSegment>> matches) {
-        Map<String, EmbeddingMatch<TextSegment>> distinct = new LinkedHashMap<>();
-        for (EmbeddingMatch<TextSegment> match : matches) {
-            if (match == null || match.embedded() == null) {
-                continue;
-            }
-            String text = match.embedded().text();
-            if (text == null || text.isBlank()) {
-                continue;
-            }
-            distinct.putIfAbsent(text, match);
-        }
-        return new ArrayList<>(distinct.values());
-    }
 
     private String buildContext(List<Lc4jRerankService.RankedSegment> ranked) {
         int maxChars = Math.max(1, properties.getMaxContextChars());
