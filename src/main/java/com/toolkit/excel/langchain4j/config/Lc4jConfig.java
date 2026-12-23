@@ -10,6 +10,7 @@ import dev.langchain4j.model.chat.StreamingChatLanguageModel;
 import dev.langchain4j.model.openai.OpenAiChatModel;
 import dev.langchain4j.model.openai.OpenAiStreamingChatModel;
 import dev.langchain4j.service.AiServices;
+import dev.langchain4j.store.memory.chat.ChatMemoryStore;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -64,13 +65,18 @@ public class Lc4jConfig {
             @Qualifier("lc4jChatModel") ChatLanguageModel lc4jChatModel,
             @Qualifier("lc4jStreamingChatModel") StreamingChatLanguageModel lc4jStreamingChatModel,
             AiChatProperties properties,
-            Lc4jAssistantTools lc4jAssistantTools) {
+            Lc4jAssistantTools lc4jAssistantTools,
+            ChatMemoryStore lc4jChatMemoryStore) {
         int maxMessages = Math.max(2, properties.getMemory().getMaxMessages());
         return AiServices.builder(Lc4jChatAssistant.class)
                 .chatLanguageModel(lc4jChatModel)
-                .streamingChatLanguageModel(lc4jStreamingChatModel) // 挂载流式模型
-                .tools(lc4jAssistantTools) // 挂载 @Tool 工具
-                .chatMemoryProvider(memoryId-> MessageWindowChatMemory.withMaxMessages(maxMessages))
+                .streamingChatLanguageModel(lc4jStreamingChatModel)
+                .tools(lc4jAssistantTools)
+                .chatMemoryProvider(memoryId -> MessageWindowChatMemory.builder()
+                        .id(memoryId)
+                        .maxMessages(maxMessages)
+                        .chatMemoryStore(lc4jChatMemoryStore)
+                        .build())
                 .systemMessageProvider(memoryId -> properties.getSystemPrompt()
                         .replace("{role}", properties.getRole())
                         .replace("{style}", properties.getStyle()))

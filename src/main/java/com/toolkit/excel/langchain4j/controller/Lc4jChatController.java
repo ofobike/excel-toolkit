@@ -3,6 +3,7 @@ package com.toolkit.excel.langchain4j.controller;
 import com.toolkit.excel.ai.dto.request.ChatRequest;
 import com.toolkit.excel.ai.dto.response.ChatResponse;
 import com.toolkit.excel.ai.dto.response.ChatSessionResponse;
+import com.toolkit.excel.ai.entity.ChatMessage;
 import com.toolkit.excel.ai.entity.PersonInfo;
 import com.toolkit.excel.ai.service.chat.SseStreamService;
 import com.toolkit.excel.common.api.ApiResponse;
@@ -76,5 +77,18 @@ public class Lc4jChatController {
     @PostMapping("/advisors/ask")
     public ApiResponse<ChatSessionResponse> chatWithAdvisors(@Valid @RequestBody ChatRequest request) {
         return ApiResponse.ok(lc4jChatService.chatWithAdvisors(request.conversationId(), request.question()));
+    }
+
+    /** 查询指定会话的历史消息（仅用户与助手消息） */
+    @GetMapping("/history")
+    public ApiResponse<List<ChatMessage>> history(@RequestParam("conversationId") String conversationId) {
+        return ApiResponse.ok(lc4jChatService.history(conversationId));
+    }
+
+    /** 清空指定会话的记忆 */
+    @DeleteMapping("/history")
+    public ApiResponse<Void> clear(@RequestParam("conversationId") String conversationId) {
+        lc4jChatService.clear(conversationId);
+        return ApiResponse.ok("会话已清空", null);
     }
 }
