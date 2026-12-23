@@ -75,6 +75,7 @@ docker run -d --name excel-backend --network excel-net -p 8088:8088 `
   -e DB_USERNAME=postgres `
   -e DB_PASSWORD=postgres `
   -e SPRING_DATA_REDIS_HOST=redis `
+  -e REDIS_HOST=redis `
   -e SPRING_DATA_REDIS_PORT=6379 `
   -e SERVER_PORT=8088 `
   -e MILVUS_HOST=host.docker.internal `
@@ -92,6 +93,8 @@ docker run -d --name excel-backend --network excel-net -p 8088:8088 `
 - `-p 8088:8088`：将宿主机 8088 端口映射到容器 8088 端口。
 - `-e NACOS_ADDR=nacos:8848`：设置 Nacos 地址，覆盖 `application.yml` 中的默认值（必须设置）。
 - `-e DB_URL=jdbc:postgresql://postgre:5432/excel_toolkit`、`DB_USERNAME`、`DB_PASSWORD`：设置容器内 PostgreSQL 连接信息，覆盖 `application.yml` 默认的 `127.0.0.1:5430`（必须设置，且 `postgre` 需已接入 `excel-net`）。
+- `-e MILVUS_HOST=host.docker.internal`、`-e SPRING_AI_VECTORSTORE_MILVUS_CLIENT_HOST=host.docker.internal`：容器内不能连 `localhost`/`127.0.0.1` 的 Milvus；Nacos 配置中 `spring.ai.vectorstore.milvus.client.host` 使用 `${MILVUS_HOST:localhost}` 占位，`hm-milvus` 已把 `19530` 映射到宿主机，因此容器内经 `host.docker.internal` 访问宿主机 Milvus。`--add-host=host.docker.internal:host-gateway` 保证 Linux/Docker Desktop 都能解析该域名。
+- `-e REDIS_HOST=redis`、`-e SPRING_DATA_REDIS_HOST=redis`、`-e SPRING_DATA_REDIS_PORT=6379`：Nacos 配置中 `spring.data.redis.host` 使用 `${REDIS_HOST:localhost}` 占位；`redis` 容器已接入 `excel-net`，容器内直接用容器名 `redis` 互访，两个变量同时保留可确保占位解析和 Spring 属性绑定任一路径都生效。
 - `-v E:\AI\excel-toolkit\logs:/app/logs`：将容器内 `/app/logs` 挂载到宿主机，确保 OOM 自动生成的 `heap.hprof` 快照不会随容器重建丢失。
 - `--restart unless-stopped`：容器异常退出或 Docker 重启后自动拉起（手动停止除外）。
 - `excel-toolkit:1.0`：使用 2.2 步构建的镜像。

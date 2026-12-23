@@ -846,6 +846,7 @@ docker build -t excel-toolkit:1.0 .
 docker run -d --name excel-backend --network excel-net -p 8088:8088 `
   -e NACOS_ADDR=nacos:8848 `
   -e SPRING_DATA_REDIS_HOST=redis `
+  -e REDIS_HOST=redis `
   -e SPRING_DATA_REDIS_PORT=6379 `
   -e SERVER_PORT=8088 `
   -e MILVUS_HOST=host.docker.internal `
