@@ -46,3 +46,4 @@ logs/
 
 ### RAG 评测临时产物 ###
 rag-eval-result-*.csv
+eval/reports/
