@@ -1,0 +1,57 @@
+{
+  "info": {
+    "name": "LangChain4j RAG Query",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8088"
+    }
+  ],
+  "item": [
+    {
+      "name": "RAG - 文档检索问答",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"question\": \"Spring AI 是什么？\",\n  \"topK\": 4,\n  \"minScore\": 0.4\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/rag/query",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "rag",
+            "query"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('success = true', () => pm.expect(body.success).to.eql(true));",
+              "pm.test('answer 非空', () => pm.expect(body.data.answer).to.be.a('string').and.not.empty);",
+              "pm.test('sources 是数组', () => pm.expect(body.data.sources).to.be.an('array'));"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

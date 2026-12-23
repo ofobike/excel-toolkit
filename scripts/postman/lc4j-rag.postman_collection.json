@@ -1,0 +1,289 @@
+{
+  "info": {
+    "name": "LangChain4j RAG Demo",
+    "description": "LangChain4j 离线入库 + pgvector 检索问答接口集合。baseUrl 默认 8088（Docker），本地启动请改成 18088。",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8088"
+    },
+    {
+      "key": "conversationId",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "RAG - 离线入库",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"RAG学习测试.md\",\n  \"version\": \"v1\",\n  \"content\": \"Spring AI 是 Spring 官方提供的 AI 工程框架，用于集成大模型、向量数据库和 RAG 能力。LangChain4j 是 Java 版 LangChain。\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/rag/ingest",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "rag",
+            "ingest"
+          ]
+        },
+        "description": "文本切片 -> Embedding -> 写入 kb_chunk_embedding。title/version 可不传，默认 未命名文档 / default。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('success = true', () => pm.expect(body.success).to.eql(true));",
+              "pm.test('至少入库 1 个切片', () => pm.expect(body.data.chunks).to.be.above(0));"
+            ]
+          }
+        }
+      ],
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      }
+    },
+    {
+      "name": "RAG - 在线问答",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"question\": \"Spring AI 是什么？\",\n  \"topK\": 4,\n  \"minScore\": 0.4\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/rag/query",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "rag",
+            "query"
+          ]
+        },
+        "description": "问题 Embedding -> pgvector 相似度检索 -> 拼 Prompt -> 模型回答，返回 answer 和 sources。"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('success = true', () => pm.expect(body.success).to.eql(true));",
+              "pm.test('answer 非空', () => pm.expect(body.data.answer).to.be.a('string').and.not.empty);",
+              "pm.test('sources 是数组', () => pm.expect(body.data.sources).to.be.an('array'));"
+            ]
+          }
+        }
+      ],
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      }
+    },
+    {
+      "name": "RAG - 不传 title/version 入库",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"content\": \"这是一段没有 title 和 version 的测试文本，用来验证默认值入库。\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/rag/ingest",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "rag",
+            "ingest"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('默认 title/version', () => {",
+              "  pm.expect(body.data.title).to.eql('未命名文档');",
+              "  pm.expect(body.data.version).to.eql('default');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      }
+    },
+    {
+      "name": "Chat - 多轮会话",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"question\": \"你好，我叫小明\",\n  \"conversationId\": \"{{conversationId}}\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/chat/session",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "chat",
+            "session"
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('success = true', () => pm.expect(body.success).to.eql(true));",
+              "if (body.data && body.data.conversationId) {",
+              "  pm.collectionVariables.set('conversationId', body.data.conversationId);",
+              "}"
+            ]
+          }
+        }
+      ],
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      }
+    },
+    {
+      "name": "Chat - 查询历史",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/chat/history?conversationId={{conversationId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "chat",
+            "history"
+          ],
+          "query": [
+            {
+              "key": "conversationId",
+              "value": "{{conversationId}}"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('success = true', () => pm.expect(body.success).to.eql(true));"
+            ]
+          }
+        }
+      ],
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      }
+    },
+    {
+      "name": "Chat - 清空历史",
+      "request": {
+        "method": "DELETE",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/api/lc4j/chat/history?conversationId={{conversationId}}",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "api",
+            "lc4j",
+            "chat",
+            "history"
+          ],
+          "query": [
+            {
+              "key": "conversationId",
+              "value": "{{conversationId}}"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('success = true', () => pm.expect(body.success).to.eql(true));",
+              "pm.collectionVariables.set('conversationId', '');"
+            ]
+          }
+        }
+      ],
+      "protocolProfileBehavior": {
+        "followRedirects": false
+      }
+    }
+  ]
+}
