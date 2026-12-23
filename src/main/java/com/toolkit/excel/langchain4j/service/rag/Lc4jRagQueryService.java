@@ -21,7 +21,9 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.regex.Pattern;
 
@@ -50,18 +52,21 @@ public class Lc4jRagQueryService {
     private final ChatLanguageModel chatModel;
     private final Lc4jRagProperties properties;
     private final Lc4jQueryRewriteService queryRewriteService;
+    private final Lc4jRerankService rerankService;
 
     public Lc4jRagQueryService(
             @Qualifier("lc4jEmbeddingModel") EmbeddingModel embeddingModel,
             @Qualifier("lc4jEmbeddingStore") EmbeddingStore<TextSegment> embeddingStore,
             @Qualifier("lc4jChatModel") ChatLanguageModel chatModel,
             Lc4jRagProperties properties,
-            Lc4jQueryRewriteService queryRewriteService) {
+            Lc4jQueryRewriteService queryRewriteService,
+            Lc4jRerankService rerankService) {
         this.embeddingModel = embeddingModel;
         this.embeddingStore = embeddingStore;
         this.chatModel = chatModel;
         this.properties = properties;
         this.queryRewriteService = queryRewriteService;
+        this.rerankService = rerankService;
     }
 
     public Lc4jRagQueryResponse query(String question, String version, Integer topK, Double minScore) {
@@ -77,19 +82,25 @@ public class Lc4jRagQueryService {
             String originalQuestion = question;
             String retrievalQuery = queryRewriteService.rewrite(originalQuestion);
 
-            log.info("[LC4J_RAG_QUERY] start originalQuestion={} retrievalQuery={} version={} versionFilter={} topK={} minScore={}",
+            // 第一道闸粗筛数量：开启 rerank 时多召回候选，否则仍按最终 topK 查询
+            boolean rerankEnabled = properties.isRerankEnabled();
+            int candidateK = rerankEnabled
+                    ? Math.max(finalTopK, Math.min(100, properties.getCandidateTopK()))
+                    : finalTopK;
+
+            log.info("[LC4J_RAG_QUERY] 开始查询 原始问题={} 检索查询={} 版本={} 版本过滤={} topK={} minScore={} 粗筛候选数={} rerank={}",
                     abbreviateLog(originalQuestion, 120), abbreviateLog(retrievalQuery, 120), safeVersion,
-                    safeVersion == null ? "ALL_VERSIONS" : "EXACT", finalTopK, finalMinScore);
+                    safeVersion == null ? "ALL_VERSIONS" : "EXACT", finalTopK, finalMinScore, candidateK, rerankEnabled);
 
             // 1. 问题向量化：只对检索 query 做 embedding
             long embedStart = System.currentTimeMillis();
             Embedding queryEmbedding = embeddingModel.embed(retrievalQuery).content();
             long embedCost = System.currentTimeMillis() - embedStart;
 
-            // 2. 相似度检索：指定 version 时在向量检索层就做 metadata 过滤
+            // 2. 第一道闸：向量相似度粗筛；指定 version 时在向量检索层就做 metadata 过滤
             EmbeddingSearchRequest.EmbeddingSearchRequestBuilder requestBuilder = EmbeddingSearchRequest.builder()
                     .queryEmbedding(queryEmbedding)
-                    .maxResults(finalTopK)
+                    .maxResults(candidateK)
                     .minScore(finalMinScore);
 
             if (safeVersion != null) {
@@ -108,12 +119,15 @@ public class Lc4jRagQueryService {
                         || m.embedded() == null
                         || !safeVersion.equals(m.embedded().metadata().getString("version")));
                 if (matches.size() != before) {
-                    log.warn("[LC4J_RAG_QUERY] version_secondary_filter version={} dropped={}",
+                    log.warn("[LC4J_RAG_QUERY] 版本二次过滤 版本={} 丢弃={}",
                             safeVersion, before - matches.size());
                 }
             }
 
-            log.info("[LC4J_RAG_QUERY] retrieved originalQuestion={} retrievalQuery={} version={} versionFilter={} embedCost={}ms searchCost={}ms matches={} topScores={}",
+            // 粗筛后去重，避免同一片段重复进入精排和上下文
+            matches = deduplicateMatches(matches);
+
+            log.info("[LC4J_RAG_QUERY] 粗筛完成 原始问题={} 检索查询={} 版本={} 版本过滤={} 向量化耗时={}ms 检索耗时={}ms 粗筛候选={} 向量分={}",
                     abbreviateLog(originalQuestion, 60), abbreviateLog(retrievalQuery, 60), safeVersion,
                     safeVersion == null ? "ALL_VERSIONS" : "EXACT", embedCost, searchCost, matches.size(),
                     matches.stream()
@@ -122,15 +136,28 @@ public class Lc4jRagQueryService {
 
             // 3. 无命中直接兜底
             if (matches.isEmpty()) {
-                log.warn("[LC4J_RAG_QUERY] no_match originalQuestion={} retrievalQuery={} version={} versionFilter={} topK={} minScore={} totalCost={}ms",
+                log.warn("[LC4J_RAG_QUERY] 无命中 原始问题={} 检索查询={} 版本={} 版本过滤={} topK={} minScore={} 总耗时={}ms",
                         abbreviateLog(originalQuestion, 120), abbreviateLog(retrievalQuery, 120), safeVersion,
                         safeVersion == null ? "ALL_VERSIONS" : "EXACT", finalTopK, finalMinScore,
                         System.currentTimeMillis() - totalStart);
                 return new Lc4jRagQueryResponse(question, NO_RESULT_ANSWER, List.of());
             }
 
-            // 4. 拼上下文：带来源标识，并按最大上下文字符数截断
-            String context = buildContext(matches);
+            // 4. 第二道闸：rerank 精排；关闭 rerank 时服务内部按向量分截断
+            List<Lc4jRerankService.RankedSegment> ranked = rerankService.rerank(retrievalQuery, matches, finalTopK);
+            if (ranked.isEmpty()) {
+                // 理论上 rerankService 已兜底；这里再保一层，保证主链路不因精排空结果中断
+                log.warn("[LC4J_RAG_QUERY] 精排结果为空，使用粗筛前{}条兜底", finalTopK);
+                ranked = matches.stream()
+                        .limit(finalTopK)
+                        .map(m -> new Lc4jRerankService.RankedSegment(m, m.score(), m.score(), "vector"))
+                        .toList();
+            }
+            log.info("[LC4J_RAG_QUERY] 精排接入完成 粗筛候选={} 最终片段={} rerank={}",
+                    matches.size(), ranked.size(), rerankEnabled);
+
+            // 5. 拼上下文：使用精排后的最终片段，带来源标识并按最大上下文字符数截断
+            String context = buildContext(ranked);
             if (context.isBlank()) {
                 return new Lc4jRagQueryResponse(question, NO_RESULT_ANSWER, List.of());
             }
@@ -142,7 +169,7 @@ public class Lc4jRagQueryService {
                     问题：%s
                     """.formatted(context, originalQuestion);
 
-            // 5. 调用模型（LangChain4j 1.0.0-beta3 使用 chat(List<ChatMessage>)）
+            // 6. 调用模型（LangChain4j 1.0.0-beta3 使用 chat(List<ChatMessage>)）
             long chatStart = System.currentTimeMillis();
             ChatResponse chatResponse = chatModel.chat(List.of(
                     SystemMessage.from(SYSTEM_PROMPT),
@@ -151,27 +178,27 @@ public class Lc4jRagQueryService {
             long chatCost = System.currentTimeMillis() - chatStart;
             String answer = chatResponse.aiMessage().text();
 
-            // 6. 组装 sources
+            // 7. 组装 sources：score 为最终排序分（开启 rerank 时为精排分）
             int snippetLength = Math.max(1, properties.getSnippetLength());
-            List<Lc4jRagSource> sources = matches.stream().map(m -> {
-                TextSegment segment = m.embedded();
+            List<Lc4jRagSource> sources = ranked.stream().map(r -> {
+                TextSegment segment = r.match().embedded();
                 return new Lc4jRagSource(
                         segment.metadata().getString("title"),
                         segment.metadata().getString("version"),
                         parseChunkIndex(segment.metadata().getString("chunkIndex")),
-                        m.score(),
+                        r.rerankScore(),
                         snippet(segment.text(), snippetLength)
                 );
             }).toList();
 
-            log.info("[LC4J_RAG_QUERY] done originalQuestion={} retrievalQuery={} version={} versionFilter={} matches={} chatCost={}ms totalCost={}ms answerLength={}",
+            log.info("[LC4J_RAG_QUERY] 查询完成 原始问题={} 检索查询={} 版本={} 版本过滤={} 最终片段={} 生成耗时={}ms 总耗时={}ms 回答长度={}",
                     abbreviateLog(originalQuestion, 60), abbreviateLog(retrievalQuery, 60), safeVersion,
                     safeVersion == null ? "ALL_VERSIONS" : "EXACT", sources.size(), chatCost,
                     System.currentTimeMillis() - totalStart, answer == null ? 0 : answer.length());
             // 返回给前端的 question 仍是用户原问题
             return new Lc4jRagQueryResponse(originalQuestion, answer, sources);
         } catch (RuntimeException e) {
-            log.error("[LC4J_RAG_QUERY] failed originalQuestion={} version={} totalCost={}ms error={}",
+            log.error("[LC4J_RAG_QUERY] 查询失败 原始问题={} 版本={} 总耗时={}ms 错误={}",
                     abbreviateLog(question, 120), safeVersion,
                     System.currentTimeMillis() - totalStart, e.getMessage(), e);
             throw e;
@@ -206,7 +233,7 @@ public class Lc4jRagQueryService {
             throw new IllegalArgumentException("topK 必须大于 0");
         }
         if (resolved > maxTopK) {
-            log.warn("[LC4J_RAG_QUERY] topK_too_large requested={} max={} useMax=true", resolved, maxTopK);
+            log.warn("[LC4J_RAG_QUERY] topK 超过上限 requested={} max={} 使用上限值", resolved, maxTopK);
             resolved = maxTopK;
         }
         return resolved;
@@ -220,16 +247,35 @@ public class Lc4jRagQueryService {
         return resolved;
     }
 
-    private String buildContext(List<EmbeddingMatch<TextSegment>> matches) {
-        int maxChars = Math.max(1, properties.getMaxContextChars());
-        StringBuilder context = new StringBuilder();
+    private List<EmbeddingMatch<TextSegment>> deduplicateMatches(List<EmbeddingMatch<TextSegment>> matches) {
+        Map<String, EmbeddingMatch<TextSegment>> distinct = new LinkedHashMap<>();
         for (EmbeddingMatch<TextSegment> match : matches) {
+            if (match == null || match.embedded() == null) {
+                continue;
+            }
             String text = match.embedded().text();
             if (text == null || text.isBlank()) {
                 continue;
             }
-            String title = match.embedded().metadata().getString("title");
-            String version = match.embedded().metadata().getString("version");
+            distinct.putIfAbsent(text, match);
+        }
+        return new ArrayList<>(distinct.values());
+    }
+
+    private String buildContext(List<Lc4jRerankService.RankedSegment> ranked) {
+        int maxChars = Math.max(1, properties.getMaxContextChars());
+        StringBuilder context = new StringBuilder();
+        for (Lc4jRerankService.RankedSegment item : ranked) {
+            if (item == null || item.match() == null || item.match().embedded() == null) {
+                continue;
+            }
+            TextSegment segment = item.match().embedded();
+            String text = segment.text();
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            String title = segment.metadata().getString("title");
+            String version = segment.metadata().getString("version");
             String block = "【来源: " + (title == null ? "未命名文档" : title)
                     + (version == null ? "" : " / " + version) + "】\n" + text + "\n\n";
             if (context.length() + block.length() > maxChars) {
